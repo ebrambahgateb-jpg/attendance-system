@@ -1,5 +1,6 @@
 // ═══════════════════════════════════════════════════════
 //   Schedule (الجدول) — عرض شهري + أسبوعي + إدارة الأنماط
+//   ⚡ محدّث: Sync Events from Active Template
 //   ⚡ محدّث: Properties + Active Template Banner + Image Slider
 //   ⚡ محدّث: GPS Location Picker for Locations Modal
 // ═══════════════════════════════════════════════════════
@@ -263,7 +264,19 @@ function renderGridView(container) {
 function renderActiveTemplateBanner() {
   const activeTemplateId = schSettings.ActiveMassTemplateID;
 
-  if (!activeTemplateId) return '';
+  if (!activeTemplateId) {
+    return `
+      <div class="sch-active-template-banner" style="background:#fef3c7;border-color:#f59e0b;">
+        <div class="sch-active-template-info">
+          <span class="sch-active-template-icon">⚠️</span>
+          <div class="sch-active-template-text">
+            <div class="sch-active-template-label">تنبيه</div>
+            <div class="sch-active-template-name">لا يوجد نمط نشط حاليًا</div>
+          </div>
+        </div>
+      </div>
+    `;
+  }
 
   const activeTemplate = schTemplates.find(t => t.id === activeTemplateId);
   if (!activeTemplate) return '';
@@ -273,13 +286,23 @@ function renderActiveTemplateBanner() {
   const hasImages = Array.isArray(props.Images) && props.Images.length > 0;
   const hasProps = hasText || hasImages;
 
+  const activeEventsCount = schEvents.filter(ev =>
+    ev.TemplateID === activeTemplateId &&
+    String(ev.Status || '').toLowerCase() === 'active'
+  ).length;
+
   return `
     <div class="sch-active-template-banner">
       <div class="sch-active-template-info">
         <span class="sch-active-template-icon">📖</span>
         <div class="sch-active-template-text">
           <div class="sch-active-template-label">النمط الحالي</div>
-          <div class="sch-active-template-name">${escapeHtml(activeTemplate.Name || '')}</div>
+          <div class="sch-active-template-name">
+            ${escapeHtml(activeTemplate.Name || '')}
+            <span style="font-size:12px;color:#64748b;font-weight:400;">
+              (${activeEventsCount} حدث)
+            </span>
+          </div>
         </div>
       </div>
 
@@ -1168,6 +1191,122 @@ function normalizeSchedule(schedule) {
     normalized[d.value] = Array.isArray(dayData) ? dayData : [];
   });
   return normalized;
+}
+
+// ═══════════════════════════════════════════════════════
+//   ⚡ Sync Events from Active Template
+//   بيمسح أحداث النمط القديم + يولّد أحداث النمط الجديد
+// ═══════════════════════════════════════════════════════
+
+async function syncEventsFromActiveTemplate(templateId) {
+  const template = schTemplates.find(t => t.id === templateId);
+  if (!template) {
+    console.warn('⚠️ Template not found:', templateId);
+    return { created: 0, deleted: 0 };
+  }
+
+  const schedule = normalizeSchedule(template.Schedule);
+  let deletedCount = 0;
+  let createdCount = 0;
+
+  // ═══ 1️⃣ امسح أحداث النمط القديم ═══
+  const oldEvents = schEvents.filter(ev => {
+    const evTemplateId = ev.TemplateID || '';
+    if (!evTemplateId) return false;
+    return evTemplateId !== templateId;
+  });
+
+  for (const ev of oldEvents) {
+    try {
+      await deleteDoc(doc(db, 'events', ev.id));
+      deletedCount++;
+    } catch (e) {
+      console.warn('⚠️ Could not delete event:', ev.id, e.message);
+    }
+  }
+
+  // ═══ 2️⃣ ولّد أحداث النمط الجديد ═══
+  const newEventIds = [];
+
+  for (const day of DAYS_OF_WEEK) {
+    const dayEvents = schedule[day.value] || [];
+
+    for (const ev of dayEvents) {
+      if (!ev.Title || !ev.Time) continue;
+
+      const eventData = {
+        Title: ev.Title,
+        Type: 'weekly',
+        DayOfWeek: day.value,
+        Time: ev.Time,
+        EndTime: ev.EndTime || getEventEndTime(ev),
+        EventTypeID: ev.EventTypeID || '',
+        RegistrationScope: ev.RegistrationScope || 'all',
+        RegistrationPersonIDs: ev.RegistrationPersonIDs || [],
+        LocationMode: ev.LocationMode || 'any',
+        LocationIds: ev.LocationIds || [],
+        Status: 'active',
+        TemplateID: templateId,
+        TemplateName: template.Name || '',
+        CreatedAt: new Date().toISOString(),
+        CreatedBy: schUser?.email || 'system'
+      };
+
+      try {
+        const ref = await addDoc(collection(db, 'events'), eventData);
+        newEventIds.push(ref.id);
+        createdCount++;
+      } catch (e) {
+        console.error('❌ Failed to create event:', ev.Title, e.message);
+      }
+    }
+  }
+
+  // ═══ 3️⃣ احفظ الـIDs في النمط ═══
+  try {
+    await updateDoc(doc(db, 'massTemplates', templateId), {
+      GeneratedEventIDs: newEventIds,
+      LastGeneratedAt: new Date().toISOString()
+    });
+  } catch (e) {
+    console.warn('⚠️ Could not save GeneratedEventIDs:', e.message);
+  }
+
+  console.log(`✅ Synced: deleted ${deletedCount}, created ${createdCount} events from "${template.Name}"`);
+  return { created: createdCount, deleted: deletedCount };
+}
+
+// ═══════════════════════════════════════════════════════
+//   ⚡ Cleanup Old Registrations (اختياري)
+// ═══════════════════════════════════════════════════════
+
+async function cleanupOldRegistrations() {
+  try {
+    const eventsSnap = await getDocs(collection(db, 'events'));
+    const validEventIds = new Set(eventsSnap.docs.map(d => d.id));
+
+    const regsSnap = await getDocs(collection(db, 'eventRegistrations'));
+    let deletedCount = 0;
+
+    for (const regDoc of regsSnap.docs) {
+      const reg = regDoc.data();
+      if (!reg.EventID) continue;
+      if (!validEventIds.has(reg.EventID)) {
+        try {
+          await deleteDoc(doc(db, 'eventRegistrations', regDoc.id));
+          deletedCount++;
+        } catch (e) {
+          console.warn('Could not delete registration:', regDoc.id, e.message);
+        }
+      }
+    }
+
+    console.log(`✅ Cleaned up ${deletedCount} orphaned registrations`);
+    return deletedCount;
+  } catch (e) {
+    console.warn('⚠️ cleanupOldRegistrations error:', e.message);
+    return 0;
+  }
 }
 
 function renderTemplateCard(template, isOwner, isViewer) {
@@ -2373,6 +2512,14 @@ window.saveTemplate = async function() {
           relatedTitle: name
         });
       }
+
+      // ═══ ⚡ لو النمط المعدّل هو النشط → أعد الـSync ═══
+      if (schSettings.ActiveMassTemplateID === currentTemplateId) {
+        console.log('🔄 Active template edited — re-syncing events...');
+        const result = await syncEventsFromActiveTemplate(currentTemplateId);
+        console.log(`✅ Re-synced: ${result.created} created, ${result.deleted} deleted`);
+      }
+
     } else {
       data.CreatedAt = new Date().toISOString();
       data.CreatedBy = schUser?.email || '';
@@ -2406,15 +2553,44 @@ window.editTemplate = function(templateId) {
 window.deleteTemplate = async function(templateId) {
   const t = schTemplates.find(x => x.id === templateId);
   if (!t) return;
-  if (!confirm(`⚠️ هل تريد حذف "${t.Name}"؟`)) return;
+
+  const isActive = schSettings.ActiveMassTemplateID === templateId;
+
+  const confirmMsg = isActive
+    ? `⚠️ هل تريد حذف "${t.Name}"؟\n\n🚨 ده النمط النشط حاليًا!\nلو حذفته، الجدول هيبقى فاضي لحد ما تختار نمط تاني.`
+    : `⚠️ هل تريد حذف "${t.Name}"؟`;
+
+  if (!confirm(confirmMsg)) return;
 
   try {
+    // ═══ لو النمط النشط → امسح أحداثه + شيل ActiveMassTemplateID ═══
+    if (isActive) {
+      const generatedIds = t.GeneratedEventIDs || [];
+
+      for (const eventId of generatedIds) {
+        try {
+          await deleteDoc(doc(db, 'events', eventId));
+        } catch (e) {
+          console.warn('Could not delete event:', eventId, e.message);
+        }
+      }
+
+      await updateDoc(doc(db, COLLECTIONS.SETTINGS, SETTINGS_DOC), {
+        ActiveMassTemplateID: null,
+        ActiveTemplateUpdatedAt: new Date().toISOString()
+      });
+      schSettings.ActiveMassTemplateID = null;
+    }
+
+    // ═══ Log ═══
     if (typeof window.logAction === 'function') {
       await window.logAction({
         action: 'template_deleted',
         type: 'template',
         title: `حذف نمط: ${t.Name}`,
-        description: `تم حذف النمط نهائيًا`,
+        description: isActive
+          ? `تم حذف النمط (كان النشط) — تم مسح أحداثه`
+          : `تم حذف النمط نهائيًا`,
         relatedID: templateId,
         relatedTitle: t.Name
       });
@@ -2456,30 +2632,49 @@ window.toggleTemplateStatus = async function(templateId) {
 };
 
 window.setActiveTemplate = async function(templateId) {
-  if (!confirm('⭐ هل تريد تعيين هذا النمط كنمط نشط؟')) return;
+  if (!confirm(
+    '⭐ هل تريد تعيين هذا النمط كنمط نشط؟\n\n' +
+    '⚠️ سيتم استبدال أحداث النمط القديم بأحداث النمط الجديد في الجدول.\n' +
+    '📌 التسجيلات القديمة هتفضل في الـDB لكن مربوطة بأحداث قديمة مش هتظهر في الجدول.'
+  )) return;
 
   const t = schTemplates.find(x => x.id === templateId);
+  const oldTemplateId = schSettings.ActiveMassTemplateID;
 
   try {
+    // ═══ 1️⃣ ولّد أحداث النمط الجديد (وانمسح القديم) ═══
+    const result = await syncEventsFromActiveTemplate(templateId);
+
+    // ═══ 2️⃣ حدّث ActiveMassTemplateID ═══
     await updateDoc(doc(db, COLLECTIONS.SETTINGS, SETTINGS_DOC), {
-      ActiveMassTemplateID: templateId
+      ActiveMassTemplateID: templateId,
+      ActiveTemplateUpdatedAt: new Date().toISOString()
     });
     schSettings.ActiveMassTemplateID = templateId;
 
+    // ═══ 3️⃣ Log ═══
     if (typeof window.logAction === 'function') {
       await window.logAction({
         action: 'template_set_active',
         type: 'template',
         title: `تعيين نمط نشط: ${t?.Name || templateId}`,
-        description: `تم تعيينه كنمط نشط للنظام`,
+        description: `تم استبدال أحداث النمط القديم (${oldTemplateId || 'none'}) بأحداث النمط الجديد (${result.created} حدث)`,
         relatedID: templateId,
         relatedTitle: t?.Name || ''
       });
     }
 
-    alert('✅ تم تعيين النمط النشط');
+    alert(
+      `✅ تم تعيين النمط النشط\n\n` +
+      `📋 الأحداث الجديدة: ${result.created}\n` +
+      `🗑️ الأحداث المحذوفة: ${result.deleted}`
+    );
+
+    // ═══ 4️⃣ أعد تحميل الصفحة عشان الجدول يعرض الأحداث الجديدة ═══
     await loadSchedulePage(document.getElementById('contentArea'));
+
   } catch (err) {
+    console.error('❌ setActiveTemplate error:', err);
     alert('خطأ: ' + err.message);
   }
 };
@@ -2564,7 +2759,6 @@ window.openLocationModal = function(locId) {
 
   modal.style.display = 'flex';
 
-  // ⚡ اربط زر "استخدم موقعي"
   const getLocBtn = document.getElementById('getCurrentLocationBtn');
   if (getLocBtn) {
     getLocBtn.onclick = () => window.getCurrentLocationForForm();
@@ -2589,7 +2783,6 @@ window.getCurrentLocationForForm = function() {
     return;
   }
 
-  // ⚡ UI Loading
   btn.disabled = true;
   icon.textContent = '⏳';
   text.textContent = 'جاري تحديد الموقع...';
@@ -3173,3 +3366,5 @@ function escapeHtml(str) {
 // ═══════════════════════════════════════════════════════
 
 window.loadSchedulePage = loadSchedulePage;
+window.syncEventsFromActiveTemplate = syncEventsFromActiveTemplate;
+window.cleanupOldRegistrations = cleanupOldRegistrations;
