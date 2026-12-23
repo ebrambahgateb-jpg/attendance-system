@@ -1,7 +1,7 @@
 // ═══════════════════════════════════════════════════════
 //   ⚡ Event Conflict Checker
 //   يمنع تسجيل شخص في حدثين متعارضين في نفس اليوم
-//   ⚡ محدّث: دعم الأحداث الممتدة لليوم التالي (EndDayOffset)
+//   ⚡ محدّث: دعم StartDate / EndDate / Time / EndTime لكل حدث (فردي وأسبوعي)
 // ═══════════════════════════════════════════════════════
 
 import {
@@ -12,6 +12,8 @@ import {
 } from "https://www.gstatic.com/firebasejs/10.13.0/firebase-firestore.js";
 
 import { db, COLLECTIONS } from './firebase-config.js';
+
+const DAY_NAMES_EN = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 
 // ═══════════════════════════════════════════════════════
 //   ⚡ Check Conflict
@@ -29,18 +31,22 @@ export async function checkEventConflict(personId, eventId, dateISO, eventData =
   }
 
   try {
-    // ═══ 1️⃣ اجلب الحدث الجديد (لو مش متوفر) ═══
+    // ═══ 1️⃣ اجلب الحدث الجديد ═══
     let newEvent = eventData;
     if (!newEvent) {
       newEvent = await getEvent(eventId);
       if (!newEvent) return { hasConflict: false, conflicts: [] };
     }
 
-    const newStart = timeToMinutes(newEvent.Time || '00:00');
-    const newEnd = timeToMinutes(newEvent.EndTime || newEvent.Time || '00:00') || newStart + 120;
-    const newEndDayOffset = Number(newEvent.EndDayOffset) || 0;
+    // ═══ حساب فترة الحدث الجديد بالكامل (epoch minutes) ═══
+    const newStartAbs = getEventStartAbs(newEvent, dateISO);
+    const newEndAbs = getEventEndAbs(newEvent, dateISO);
 
-    // ═══ 2️⃣ اجلب كل تسجيلات الشخص ═══
+    if (newStartAbs === null || newEndAbs === null) {
+      return { hasConflict: false, conflicts: [] };
+    }
+
+    // ═══ 2️⃣ اجلب كل تسجيلات الشخص + كل الأحداث ═══
     const [attendanceSnap, registrationSnap, eventsSnap] = await Promise.all([
       getDocs(query(
         collection(db, COLLECTIONS.ATTENDANCE),
@@ -73,10 +79,7 @@ export async function checkEventConflict(personId, eventId, dateISO, eventData =
       const attDate = att.OccurrenceDate || getDateFromScanTime(att.ScanTime);
       if (!attDate) return;
 
-      const conflict = checkTimeConflictWithExtension(
-        newStart, newEnd, newEndDayOffset, dateISO,
-        otherEvent, attDate
-      );
+      const conflict = checkAbsoluteOverlap(newStartAbs, newEndAbs, otherEvent, attDate);
 
       if (conflict) {
         conflicts.push({
@@ -104,14 +107,11 @@ export async function checkEventConflict(personId, eventId, dateISO, eventData =
       const otherEvent = allEvents[reg.EventID];
       if (!otherEvent) return;
 
-      // ═══ احسب تاريخ الحدث التاني (لو مش متسجل) ═══
+      // ═══ احسب تاريخ الحدث التاني ═══
       const otherDate = reg.OccurrenceDate || getEventStartDateForDate(otherEvent, dateISO);
       if (!otherDate) return;
 
-      const conflict = checkTimeConflictWithExtension(
-        newStart, newEnd, newEndDayOffset, dateISO,
-        otherEvent, otherDate
-      );
+      const conflict = checkAbsoluteOverlap(newStartAbs, newEndAbs, otherEvent, otherDate);
 
       if (conflict) {
         conflicts.push({
@@ -149,23 +149,108 @@ export async function checkEventConflict(personId, eventId, dateISO, eventData =
 }
 
 // ═══════════════════════════════════════════════════════
-//   ⚡ Check Time Conflict with Extension
-//   بيحسب التداخل بين حدثين مع دعم الامتداد لليوم التالي
+//   ⚡ Absolute Time Helpers
 // ═══════════════════════════════════════════════════════
 
-function checkTimeConflictWithExtension(newStart, newEnd, newEndDayOffset, newDateISO, otherEvent, otherDateISO) {
-  if (!otherDateISO) return null;
+/**
+ * ⚡ بداية الحدث بالدقائق المطلقة (epoch minutes)
+ */
+function getEventStartAbs(event, referenceDateISO) {
+  const type = String(event.Type || 'once').toLowerCase();
+  const time = timeToMinutes(event.Time || '00:00');
 
-  const otherStart = timeToMinutes(otherEvent.Time || '00:00');
-  const otherEnd = timeToMinutes(otherEvent.EndTime || otherEvent.Time || '00:00') || otherStart + 120;
-  const otherEndDayOffset = Number(otherEvent.EndDayOffset) || 0;
+  // ═══ فردي (once) ═══
+  if (type === 'once') {
+    const startDate = event.StartDate || event.Date || referenceDateISO;
+    if (!startDate) return null;
+    return dateToMinutes(startDate) + time;
+  }
 
-  // ═══ تحويل كل حدث لـ"فترة" بالدقائق من تاريخ مرجعي (epoch) ═══
-  const newStartAbs = dateToMinutes(newDateISO) + newStart;
-  const newEndAbs = dateToMinutes(newDateISO) + newEndDayOffset * 1440 + newEnd;
+  // ═══ أسبوعي (weekly) ═══
+  if (type === 'weekly') {
+    const refDate = new Date(referenceDateISO + 'T00:00:00');
+    const refDayName = DAY_NAMES_EN[refDate.getDay()];
 
-  const otherStartAbs = dateToMinutes(otherDateISO) + otherStart;
-  const otherEndAbs = dateToMinutes(otherDateISO) + otherEndDayOffset * 1440 + otherEnd;
+    if (event.DayOfWeek === refDayName) {
+      // ═══ لو فيه StartDate محدد، اتأكد إن التاريخ الحالي >= StartDate ═══
+      if (event.StartDate && referenceDateISO < event.StartDate) return null;
+      return dateToMinutes(referenceDateISO) + time;
+    }
+
+    const targetJsDay = DAY_NAMES_EN.indexOf(event.DayOfWeek);
+    if (targetJsDay === -1) return null;
+
+    const diff = (refDate.getDay() - targetJsDay + 7) % 7;
+    const eventDate = new Date(refDate);
+    eventDate.setDate(refDate.getDate() - diff);
+
+    const eventDateISO = formatDateISO(eventDate);
+
+    if (event.StartDate && eventDateISO < event.StartDate) return null;
+
+    return dateToMinutes(eventDateISO) + time;
+  }
+
+  return null;
+}
+
+/**
+ * ⚡ نهاية الحدث بالدقائق المطلقة (epoch minutes)
+ */
+function getEventEndAbs(event, referenceDateISO) {
+  const type = String(event.Type || 'once').toLowerCase();
+  const startTime = timeToMinutes(event.Time || '00:00');
+  const endTime = timeToMinutes(event.EndTime || event.Time || '00:00') || startTime + 120;
+  const endDayOffset = Number(event.EndDayOffset) || 0;
+
+  // ═══ فردي (once) ═══
+  if (type === 'once') {
+    const startDateStr = event.StartDate || event.Date || referenceDateISO;
+    if (!startDateStr) return null;
+
+    // ═══ لو فيه EndDate ═══
+    if (event.EndDate) {
+      return dateToMinutes(event.EndDate) + endTime;
+    }
+
+    // ═══ Fallback: EndDayOffset ═══
+    const endD = new Date(startDateStr + 'T00:00:00');
+    endD.setDate(endD.getDate() + endDayOffset);
+    return dateToMinutes(formatDateISO(endD)) + endTime;
+  }
+
+  // ═══ أسبوعي (weekly) ═══
+  if (type === 'weekly') {
+    const startAbs = getEventStartAbs(event, referenceDateISO);
+    if (startAbs === null) return null;
+
+    // ═══ لو فيه EndDate محدد (تاريخ النهاية للحدث الأسبوعي) ═══
+    if (event.EndDate) {
+      // ═══ احسب تاريخ بداية الحدث في الأسبوع ده ═══
+      const startDateISO = formatDateISOFromMinutes(startAbs);
+      // ═══ الفرق بين StartDate و EndDate ═══
+      const totalDays = Math.round(
+        (new Date(event.EndDate + 'T00:00:00') - new Date(startDateISO + 'T00:00:00')) / (1000 * 60 * 60 * 24)
+      );
+      if (totalDays < 0) return null;
+      return startAbs - startTime + totalDays * 1440 + endTime;
+    }
+
+    // ═══ Fallback: EndDayOffset ═══
+    return startAbs - startTime + endDayOffset * 1440 + endTime;
+  }
+
+  return null;
+}
+
+/**
+ * ⚡ فحص التداخل بين حدثين بالدقائق المطلقة
+ */
+function checkAbsoluteOverlap(newStartAbs, newEndAbs, otherEvent, otherDateISO) {
+  const otherStartAbs = getEventStartAbs(otherEvent, otherDateISO);
+  const otherEndAbs = getEventEndAbs(otherEvent, otherDateISO);
+
+  if (otherStartAbs === null || otherEndAbs === null) return null;
 
   // ═══ فحص التداخل ═══
   if (newStartAbs < otherEndAbs && otherStartAbs < newEndAbs) {
@@ -281,8 +366,19 @@ function dateToMinutes(dateISO) {
   }
 }
 
-function hasTimeOverlap(start1, end1, start2, end2) {
-  return start1 < end2 && start2 < end1;
+function formatDateISOFromMinutes(minutes) {
+  const d = new Date(minutes * 60 * 1000);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${dd}`;
+}
+
+function formatDateISO(date) {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
 }
 
 function getDateFromScanTime(scanTime) {
@@ -299,53 +395,27 @@ function getDateFromScanTime(scanTime) {
   }
 }
 
-function isEventOnDate(event, dateISO) {
-  const type = String(event.Type || 'once').toLowerCase();
-  const d = new Date(dateISO + 'T00:00:00');
-  const dayName = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'][d.getDay()];
-
-  if (type === 'weekly') {
-    return event.DayOfWeek === dayName;
-  }
-
-  if (type === 'once') {
-    return event.Date === dateISO;
-  }
-
-  return false;
-}
-
 function getEventStartDateForDate(event, referenceDateISO) {
   const type = String(event.Type || 'once').toLowerCase();
-  if (type === 'once') return event.Date || referenceDateISO;
+  if (type === 'once') return event.StartDate || event.Date || referenceDateISO;
 
   if (type === 'weekly') {
     const refDate = new Date(referenceDateISO + 'T00:00:00');
-    const refDayName = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'][refDate.getDay()];
+    const refDayName = DAY_NAMES_EN[refDate.getDay()];
 
     if (event.DayOfWeek === refDayName) return referenceDateISO;
 
-    const targetJsDay = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'].indexOf(event.DayOfWeek);
+    const targetJsDay = DAY_NAMES_EN.indexOf(event.DayOfWeek);
     if (targetJsDay === -1) return null;
 
     const diff = (refDate.getDay() - targetJsDay + 7) % 7;
     const eventDate = new Date(refDate);
     eventDate.setDate(refDate.getDate() - diff);
 
-    const y = eventDate.getFullYear();
-    const m = String(eventDate.getMonth() + 1).padStart(2, '0');
-    const dd = String(eventDate.getDate()).padStart(2, '0');
-    return `${y}-${m}-${dd}`;
+    return formatDateISO(eventDate);
   }
 
   return null;
-}
-
-function formatDateISO(date) {
-  const y = date.getFullYear();
-  const m = String(date.getMonth() + 1).padStart(2, '0');
-  const d = String(date.getDate()).padStart(2, '0');
-  return `${y}-${m}-${d}`;
 }
 
 // ═══════════════════════════════════════════════════════
