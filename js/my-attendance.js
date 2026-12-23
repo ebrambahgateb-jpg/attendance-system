@@ -1,6 +1,7 @@
 // ═══════════════════════════════════════════════════════
 //   My Attendance (سجل حضورك بنفسك) — Events
 //   ⚡ محدّث: GPS محسّن + watchPosition + Tolerance
+//   ⚡ محدّث: دعم الأحداث العابرة لمنتصف الليل (Overnight Events)
 // ═══════════════════════════════════════════════════════
 
 import {
@@ -39,11 +40,11 @@ let maLocationWatchId = null;
 
 // ═══ Constants ═══
 const MA_SCAN_COOLDOWN = 2000;
-const MA_MAX_ACCURACY = 50;            // ⚡ 50 متر (بدل 15)
-const MA_GOOD_ACCURACY = 25;           // ⚡ دقة جيدة (نتوقف عندها)
-const MA_STRICT_RADIUS = false;         // ⚡ يستخدم Radius + Tolerance
-const MA_LOCATION_TIMEOUT = 20000;     // ⚡ 20 ثانية كحد أقصى
-const MA_MIN_ATTEMPTS = 3;             // ⚡ 3 قراءات على الأقل
+const MA_MAX_ACCURACY = 50;
+const MA_GOOD_ACCURACY = 25;
+const MA_STRICT_RADIUS = false;
+const MA_LOCATION_TIMEOUT = 20000;
+const MA_MIN_ATTEMPTS = 3;
 
 // ═══════════════════════════════════════════════════════
 //   Load Page
@@ -188,11 +189,11 @@ function renderMyAttendancePage(area) {
         <option value="">-- اختر الحدث --</option>
         ${maEvents.map(e => {
           const type = String(e.Type || 'once').toLowerCase();
-          const typeLabel = type === 'weekly' ? '🔄' : '📅';
           const endTime = getEventEndTime(e);
           const eventType = maAvailableEventTypes.find(t => t.id === e.EventTypeID);
           const typeIcon = eventType ? (eventType.Icon || '📅') : '📅';
-          return `<option value="${e.id}">${typeIcon} ${escapeHtml(e.Title || '')} — ${e.Time || ''} - ${endTime}</option>`;
+          const continuationMark = e._isContinuation ? ' ⬅️ مستمر' : '';
+          return `<option value="${e.id}">${typeIcon} ${escapeHtml(e.Title || '')} — ${e.Time || ''} - ${endTime}${continuationMark}</option>`;
         }).join('')}
       </select>
 
@@ -279,8 +280,14 @@ function renderEventInfo() {
   if (type === 'weekly') {
     const days = {Sunday:'الأحد',Monday:'الاثنين',Tuesday:'الثلاثاء',Wednesday:'الأربعاء',Thursday:'الخميس',Friday:'الجمعة',Saturday:'السبت'};
     dayText = 'كل ' + (days[maSelectedEvent.DayOfWeek] || '');
+    if (maSelectedEvent._isContinuation) {
+      dayText += ' (مستمر من اليوم السابق ⬅️)';
+    }
   } else {
-    dayText = maSelectedEvent.Date || '';
+    dayText = maSelectedEvent.StartDate || maSelectedEvent.Date || '';
+    if (maSelectedEvent.EndDate && maSelectedEvent.EndDate !== (maSelectedEvent.StartDate || maSelectedEvent.Date)) {
+      dayText += ` → ${maSelectedEvent.EndDate}`;
+    }
   }
 
   const isOpen = isEventOpenNow(maSelectedEvent);
@@ -354,13 +361,11 @@ function checkLocation() {
     return;
   }
 
-  // ⚡ اوقف أي watch سابق
   stopLocationWatch();
 
   statusEl.className = 'ma-location-status checking';
   statusEl.innerHTML = '<span class="dot"></span><span>📡 جاري تحديد الموقع بدقة...</span>';
 
-  // ⚡ ابدأ watchPosition
   let attempts = 0;
   let bestPosition = null;
   let bestAccuracy = Infinity;
@@ -379,16 +384,10 @@ function checkLocation() {
 
       console.log(`📍 Location attempt ${attempts}: accuracy=${Math.round(accuracy)}m, elapsed=${Math.round(elapsed/1000)}s`);
 
-      // ⚡ احفظ الأحسن
       if (accuracy < bestAccuracy) {
         bestAccuracy = accuracy;
         bestPosition = pos;
       }
-
-      // ⚡ شرط الإنهاء:
-      // 1. دقة جيدة (≤ 25 متر) → توقف فورًا
-      // 2. أو مرت 20 ثانية → توقف وخد الأحسن
-      // 3. أو 5 محاولات + دقة مقبولة (≤ 50 متر)
 
       const shouldStop =
         accuracy <= MA_GOOD_ACCURACY ||
@@ -400,7 +399,6 @@ function checkLocation() {
         stopLocationWatch();
         finalizeLocationCheck(bestPosition, statusEl);
       } else {
-        // ⚡ حدّث الحالة
         statusEl.className = 'ma-location-status checking';
         statusEl.innerHTML = `<span class="dot"></span><span>📡 تحسين الدقة... (${Math.round(accuracy)}م)</span>`;
       }
@@ -408,7 +406,6 @@ function checkLocation() {
     (err) => {
       if (resolved) return;
 
-      // ⚡ لو فيه قراءة أحسن → استخدمها
       if (bestPosition) {
         resolved = true;
         stopLocationWatch();
@@ -435,7 +432,6 @@ function checkLocation() {
     }
   );
 
-  // ⚡ Timeout إجباري بعد 20 ثانية
   setTimeout(() => {
     if (resolved) return;
     resolved = true;
@@ -473,7 +469,6 @@ function finalizeLocationCheck(position, statusEl) {
 
   console.log(`✅ Final location: accuracy=${Math.round(maUserLocation.accuracy)}m`);
 
-  // ⚡ لو الدقة سيئة جدًا → رفض
   if (maUserLocation.accuracy > MA_MAX_ACCURACY) {
     statusEl.className = 'ma-location-status invalid';
     statusEl.innerHTML = `<span class="dot"></span><span>⚠️ دقة GPS ضعيفة (${Math.round(maUserLocation.accuracy)}م). اقترب من نافذة/باب وحاول مجددًا.</span>`;
@@ -530,7 +525,6 @@ function validateLocation(loc) {
   for (const targetLoc of allowedLocations) {
     const distance = getDistance(loc.lat, loc.lng, targetLoc.Lat, targetLoc.Lng);
 
-    // ⚡ السماحية = Radius + Tolerance
     const allowed = MA_STRICT_RADIUS
       ? (targetLoc.Radius || 4)
       : ((targetLoc.Radius || 4) + (targetLoc.Tolerance || 15));
@@ -764,7 +758,6 @@ async function processScan(scannedText) {
       return showResult('error', 'QR غير صالح', 'هذا QR ليس من الأماكن المسموحة لهذا الحدث.');
     }
 
-    // ═══ الموقع ═══
     const locationEnabled = maSettings.LocationEnabled !== false;
 
     if (locationEnabled) {
@@ -800,7 +793,6 @@ async function processScan(scannedText) {
       }
     }
 
-        // ⚡ فحص التعارض
     const conflictCheck = await checkEventConflict(
       maPerson.id,
       maSelectedEvent.id,
@@ -817,12 +809,11 @@ async function processScan(scannedText) {
       );
     }
 
-   // ⚡ فحص التكرار — إجباري دائمًا
-const isDup = await checkAlreadyRegistered(maPerson.id, maSelectedEvent.id, occurrenceDate);
+    const isDup = await checkAlreadyRegistered(maPerson.id, maSelectedEvent.id, occurrenceDate);
 
-if (isDup) {
-  return showResult('error', 'مسجّل بالفعل', 'سجّلت حضورك مسبقاً لهذا الحدث.');
-}
+    if (isDup) {
+      return showResult('error', 'مسجّل بالفعل', 'سجّلت حضورك مسبقاً لهذا الحدث.');
+    }
 
     await addDoc(collection(db, COLLECTIONS.ATTENDANCE), {
       PersonID: maPerson.id,
@@ -977,7 +968,7 @@ function playSound(type) {
 }
 
 // ═══════════════════════════════════════════════════════
-//   Time Helpers
+//   ⚡ Time Helpers (يدعم الأحداث العابرة لمنتصف الليل)
 // ═══════════════════════════════════════════════════════
 
 function getEventEndTime(event) {
@@ -1003,22 +994,41 @@ function isEventOpenNow(event) {
 
   const now = new Date();
 
-  const [sh, sm] = String(event.Time || '00:00').split(':').map(Number);
-  const eventStart = new Date(now);
-  eventStart.setHours(sh || 0, sm || 0, 0, 0);
+  const eventStartTime = event.Time || '00:00';
+  const eventEndTime = getEventEndTime(event);
 
-  const endTime = getEventEndTime(event);
-  const [eh, em] = String(endTime).split(':').map(Number);
-  const eventEnd = new Date(now);
-  eventEnd.setHours(eh || 0, em || 0, 0, 0);
+  const [sh, sm] = String(eventStartTime).split(':').map(Number);
+  const [eh, em] = String(eventEndTime).split(':').map(Number);
+
+  const startMinutes = (sh || 0) * 60 + (sm || 0);
+  const endMinutes = (eh || 0) * 60 + (em || 0);
+  const nowMinutes = now.getHours() * 60 + now.getMinutes();
 
   const openBefore = Number(maSettings.OpenBeforeMinutes || 30);
   const closeAfter = Number(maSettings.CloseAfterMinutes || 15);
 
-  const openTime = new Date(eventStart.getTime() - openBefore * 60000);
-  const closeTime = new Date(eventEnd.getTime() + closeAfter * 60000);
+  // ═══ هل الحدث بيعبر منتصف الليل؟ ═══
+  const isOvernight = endMinutes < startMinutes;
 
-  return now >= openTime && now <= closeTime;
+  if (isOvernight) {
+    // ═══ النافذة: من start - openBefore → 23:59 + 00:00 → end + closeAfter ═══
+    const openTime = startMinutes - openBefore;
+    const closeTime = endMinutes + closeAfter;
+
+    // ═══ الحالة 1: الوقت الحالي بعد الفتح وقبل منتصف الليل ═══
+    const inBeforeMidnight = nowMinutes >= openTime && nowMinutes <= 23 * 60 + 59;
+
+    // ═══ الحالة 2: الوقت الحالي بعد منتصف الليل وقبل الإغلاق ═══
+    const inAfterMidnight = nowMinutes >= 0 && nowMinutes <= closeTime;
+
+    return inBeforeMidnight || inAfterMidnight;
+  } else {
+    // ═══ الحدث في نفس اليوم ═══
+    const openTime = startMinutes - openBefore;
+    const closeTime = endMinutes + closeAfter;
+
+    return nowMinutes >= openTime && nowMinutes <= closeTime;
+  }
 }
 
 function getTodayOccurrence(event) {
@@ -1029,13 +1039,52 @@ function getTodayOccurrence(event) {
   const todayStr = formatDateISO(today);
   const type = String(event.Type || 'once').toLowerCase();
 
+  // ═══ 1️⃣ أحداث أسبوعية (weekly) ═══
   if (type === 'weekly') {
     const days = ['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'];
-    if (days[today.getDay()] !== event.DayOfWeek) return null;
-    return todayStr;
+    const todayJsDay = today.getDay();
+    const startDayName = event.DayOfWeek;
+    const endDayName = event.EndDayOfWeek || event.DayOfWeek;
+
+    const startJsDay = days.indexOf(startDayName);
+    const endJsDay = days.indexOf(endDayName);
+
+    if (startJsDay === -1) return null;
+
+    // ═══ النهاردة يوم البداية ═══
+    if (todayJsDay === startJsDay) {
+      return todayStr;
+    }
+
+    // ═══ هل النهاردة يوم النهاية أو في المنتصف؟ ═══
+    if (startJsDay !== endJsDay && endJsDay !== -1) {
+      const diffFromStart = (todayJsDay - startJsDay + 7) % 7;
+      let totalSpan = (endJsDay - startJsDay + 7) % 7;
+      if (totalSpan === 0) totalSpan = 7;
+
+      if (diffFromStart > 0 && diffFromStart <= totalSpan) {
+        // ═══ ده اليوم التالي للحدث الأسبوعي — نرجّع تاريخ النهاردة عشان التسجيل ═══
+        return todayStr;
+      }
+    }
+
+    return null;
   }
 
-  if (event.Date === todayStr) return todayStr;
+  // ═══ 2️⃣ أحداث فردية (once) ═══
+  if (type === 'once') {
+    const startDateStr = event.StartDate || event.Date;
+    if (!startDateStr) return null;
+
+    const endDateStr = event.EndDate || startDateStr;
+
+    if (todayStr >= startDateStr && todayStr <= endDateStr) {
+      return todayStr;
+    }
+
+    return null;
+  }
+
   return null;
 }
 
