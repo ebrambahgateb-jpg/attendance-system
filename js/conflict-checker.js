@@ -1,6 +1,7 @@
 // ═══════════════════════════════════════════════════════
 //   ⚡ Event Conflict Checker
 //   يمنع تسجيل شخص في حدثين متعارضين في نفس اليوم
+//   ⚡ محدّث: دعم الأحداث الممتدة لليوم التالي (EndDayOffset)
 // ═══════════════════════════════════════════════════════
 
 import {
@@ -19,7 +20,7 @@ import { db, COLLECTIONS } from './firebase-config.js';
 //   @param {string} dateISO - التاريخ (YYYY-MM-DD)
 //   @param {Object} eventData - بيانات الحدث الجديد (اختياري)
 //   @param {Object} options - { excludeRegistrationId }
-//   @returns {Object} { hasConflict, conflicts: [{event, eventTitle, time, endTime}] }
+//   @returns {Object} { hasConflict, conflicts: [{eventId, eventTitle, time, endTime, date}] }
 // ═══════════════════════════════════════════════════════
 
 export async function checkEventConflict(personId, eventId, dateISO, eventData = null, options = {}) {
@@ -28,7 +29,7 @@ export async function checkEventConflict(personId, eventId, dateISO, eventData =
   }
 
   try {
-    // ⚡ 1. اجلب الحدث الجديد (لو مش متوفر)
+    // ═══ 1️⃣ اجلب الحدث الجديد (لو مش متوفر) ═══
     let newEvent = eventData;
     if (!newEvent) {
       newEvent = await getEvent(eventId);
@@ -37,9 +38,10 @@ export async function checkEventConflict(personId, eventId, dateISO, eventData =
 
     const newStart = timeToMinutes(newEvent.Time || '00:00');
     const newEnd = timeToMinutes(newEvent.EndTime || newEvent.Time || '00:00') || newStart + 120;
+    const newEndDayOffset = Number(newEvent.EndDayOffset) || 0;
 
-    // ⚡ 2. اجلب كل تسجيلات الشخص
-    const [attendanceSnap, registrationSnap] = await Promise.all([
+    // ═══ 2️⃣ اجلب كل تسجيلات الشخص ═══
+    const [attendanceSnap, registrationSnap, eventsSnap] = await Promise.all([
       getDocs(query(
         collection(db, COLLECTIONS.ATTENDANCE),
         where('PersonID', '==', personId)
@@ -47,33 +49,49 @@ export async function checkEventConflict(personId, eventId, dateISO, eventData =
       getDocs(query(
         collection(db, 'eventRegistrations'),
         where('PersonID', '==', personId)
-      )).catch(() => ({ docs: [] }))
+      )).catch(() => ({ docs: [] })),
+      getDocs(collection(db, 'events')).catch(() => ({ docs: [] }))
     ]);
 
-    // ⚡ 3. اجلب كل الأحداث (للتحقق من النوع)
-    const eventsSnap = await getDocs(collection(db, 'events')).catch(() => ({ docs: [] }));
     const allEvents = {};
     eventsSnap.docs.forEach(d => {
       allEvents[d.id] = { id: d.id, ...d.data() };
     });
 
-    // ⚡ 4. احسب الأحداث اللي الشخص مسجّل فيها في نفس اليوم
-    const sameDayEventIds = new Set();
+    const conflicts = [];
 
-    // ⚡ من Attendance
+    // ═══ 3️⃣ فحص Attendance ═══
     attendanceSnap.docs.forEach(doc => {
       const att = doc.data();
       if (!att.EventID) return;
-      if (att.EventID === eventId) return;  // تجاهل نفس الحدث
+      if (att.EventID === eventId) return;
       if (options.excludeRegistrationId && doc.id === options.excludeRegistrationId) return;
 
+      const otherEvent = allEvents[att.EventID];
+      if (!otherEvent) return;
+
       const attDate = att.OccurrenceDate || getDateFromScanTime(att.ScanTime);
-      if (attDate === dateISO) {
-        sameDayEventIds.add(att.EventID);
+      if (!attDate) return;
+
+      const conflict = checkTimeConflictWithExtension(
+        newStart, newEnd, newEndDayOffset, dateISO,
+        otherEvent, attDate
+      );
+
+      if (conflict) {
+        conflicts.push({
+          eventId: otherEvent.id,
+          eventTitle: otherEvent.Title || '',
+          time: otherEvent.Time || '',
+          endTime: otherEvent.EndTime || '',
+          date: attDate,
+          conflictStart: conflict.conflictStart,
+          conflictEnd: conflict.conflictEnd
+        });
       }
     });
 
-    // ⚡ من Registrations (excluding cancelled)
+    // ═══ 4️⃣ فحص Registrations ═══
     registrationSnap.docs.forEach(doc => {
       const reg = doc.data();
       if (!reg.EventID) return;
@@ -81,50 +99,83 @@ export async function checkEventConflict(personId, eventId, dateISO, eventData =
       if (options.excludeRegistrationId && doc.id === options.excludeRegistrationId) return;
 
       const status = String(reg.Status || '').toLowerCase();
-      // ⚡ نتجاهل الـcancelled
       if (status === 'cancelled' || status === 'rejected') return;
 
-      // ⚡ هل الحدث ده بيحصل في نفس اليوم؟
-      const event = allEvents[reg.EventID];
-      if (!event) return;
-
-      if (isEventOnDate(event, dateISO)) {
-        sameDayEventIds.add(reg.EventID);
-      }
-    });
-
-    // ⚡ 5. قارن الأوقات
-    const conflicts = [];
-
-    sameDayEventIds.forEach(id => {
-      const otherEvent = allEvents[id];
+      const otherEvent = allEvents[reg.EventID];
       if (!otherEvent) return;
 
-      const otherStart = timeToMinutes(otherEvent.Time || '00:00');
-      const otherEnd = timeToMinutes(otherEvent.EndTime || otherEvent.Time || '00:00') || otherStart + 120;
+      // ═══ احسب تاريخ الحدث التاني (لو مش متسجل) ═══
+      const otherDate = reg.OccurrenceDate || getEventStartDateForDate(otherEvent, dateISO);
+      if (!otherDate) return;
 
-      // ⚡ فحص التداخل
-      if (hasTimeOverlap(newStart, newEnd, otherStart, otherEnd)) {
+      const conflict = checkTimeConflictWithExtension(
+        newStart, newEnd, newEndDayOffset, dateISO,
+        otherEvent, otherDate
+      );
+
+      if (conflict) {
         conflicts.push({
-          eventId: id,
+          eventId: otherEvent.id,
           eventTitle: otherEvent.Title || '',
           time: otherEvent.Time || '',
           endTime: otherEvent.EndTime || '',
-          conflictStart: Math.max(newStart, otherStart),
-          conflictEnd: Math.min(newEnd, otherEnd)
+          date: otherDate,
+          conflictStart: conflict.conflictStart,
+          conflictEnd: conflict.conflictEnd
         });
       }
     });
 
+    // ═══ 5️⃣ إزالة التكرار ═══
+    const uniqueConflicts = [];
+    const seen = new Set();
+    conflicts.forEach(c => {
+      const key = `${c.eventId}_${c.date}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        uniqueConflicts.push(c);
+      }
+    });
+
     return {
-      hasConflict: conflicts.length > 0,
-      conflicts
+      hasConflict: uniqueConflicts.length > 0,
+      conflicts: uniqueConflicts
     };
 
   } catch (err) {
     console.error('❌ checkEventConflict error:', err);
     return { hasConflict: false, conflicts: [], error: err.message };
   }
+}
+
+// ═══════════════════════════════════════════════════════
+//   ⚡ Check Time Conflict with Extension
+//   بيحسب التداخل بين حدثين مع دعم الامتداد لليوم التالي
+// ═══════════════════════════════════════════════════════
+
+function checkTimeConflictWithExtension(newStart, newEnd, newEndDayOffset, newDateISO, otherEvent, otherDateISO) {
+  if (!otherDateISO) return null;
+
+  const otherStart = timeToMinutes(otherEvent.Time || '00:00');
+  const otherEnd = timeToMinutes(otherEvent.EndTime || otherEvent.Time || '00:00') || otherStart + 120;
+  const otherEndDayOffset = Number(otherEvent.EndDayOffset) || 0;
+
+  // ═══ تحويل كل حدث لـ"فترة" بالدقائق من تاريخ مرجعي (epoch) ═══
+  const newStartAbs = dateToMinutes(newDateISO) + newStart;
+  const newEndAbs = dateToMinutes(newDateISO) + newEndDayOffset * 1440 + newEnd;
+
+  const otherStartAbs = dateToMinutes(otherDateISO) + otherStart;
+  const otherEndAbs = dateToMinutes(otherDateISO) + otherEndDayOffset * 1440 + otherEnd;
+
+  // ═══ فحص التداخل ═══
+  if (newStartAbs < otherEndAbs && otherStartAbs < newEndAbs) {
+    return {
+      conflictStart: Math.max(newStartAbs, otherStartAbs),
+      conflictEnd: Math.min(newEndAbs, otherEndAbs)
+    };
+  }
+
+  return null;
 }
 
 // ═══════════════════════════════════════════════════════
@@ -165,6 +216,7 @@ export async function getPersonDaySchedule(personId, dateISO) {
         eventTitle: event.Title || '',
         time: event.Time || '',
         endTime: event.EndTime || '',
+        endDayOffset: Number(event.EndDayOffset) || 0,
         method: att.Method || 'scanner'
       });
     });
@@ -191,6 +243,7 @@ export function showConflictAlert(conflicts, newEventTitle = '') {
   conflicts.forEach((c, idx) => {
     msg += `\n${idx + 1}. 🎯 ${c.eventTitle}\n`;
     msg += `   🕐 ${c.time} - ${c.endTime}\n`;
+    if (c.date) msg += `   📅 ${c.date}\n`;
   });
 
   msg += `\n⚠️ لا يمكن التسجيل في حدثين متعارضين في نفس اليوم.`;
@@ -217,6 +270,15 @@ function timeToMinutes(timeStr) {
   if (!timeStr) return 0;
   const [h, m] = String(timeStr).split(':').map(Number);
   return (h || 0) * 60 + (m || 0);
+}
+
+function dateToMinutes(dateISO) {
+  try {
+    const d = new Date(dateISO + 'T00:00:00');
+    return Math.floor(d.getTime() / (1000 * 60));
+  } catch (e) {
+    return 0;
+  }
 }
 
 function hasTimeOverlap(start1, end1, start2, end2) {
@@ -251,6 +313,39 @@ function isEventOnDate(event, dateISO) {
   }
 
   return false;
+}
+
+function getEventStartDateForDate(event, referenceDateISO) {
+  const type = String(event.Type || 'once').toLowerCase();
+  if (type === 'once') return event.Date || referenceDateISO;
+
+  if (type === 'weekly') {
+    const refDate = new Date(referenceDateISO + 'T00:00:00');
+    const refDayName = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'][refDate.getDay()];
+
+    if (event.DayOfWeek === refDayName) return referenceDateISO;
+
+    const targetJsDay = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'].indexOf(event.DayOfWeek);
+    if (targetJsDay === -1) return null;
+
+    const diff = (refDate.getDay() - targetJsDay + 7) % 7;
+    const eventDate = new Date(refDate);
+    eventDate.setDate(refDate.getDate() - diff);
+
+    const y = eventDate.getFullYear();
+    const m = String(eventDate.getMonth() + 1).padStart(2, '0');
+    const dd = String(eventDate.getDate()).padStart(2, '0');
+    return `${y}-${m}-${dd}`;
+  }
+
+  return null;
+}
+
+function formatDateISO(date) {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
 }
 
 // ═══════════════════════════════════════════════════════
