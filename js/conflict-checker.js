@@ -1,7 +1,9 @@
 // ═══════════════════════════════════════════════════════
 //   ⚡ Event Conflict Checker
 //   يمنع تسجيل شخص في حدثين متعارضين في نفس اليوم
-//   ⚡ محدّث: دعم StartDate / EndDate / Time / EndTime لكل حدث (فردي وأسبوعي)
+//   ⚡ محدّث:
+//     - أحداث أسبوعية: DayOfWeek + EndDayOfWeek + Time + EndTime
+//     - أحداث فردية: StartDate + EndDate + Time + EndTime
 // ═══════════════════════════════════════════════════════
 
 import {
@@ -172,8 +174,6 @@ function getEventStartAbs(event, referenceDateISO) {
     const refDayName = DAY_NAMES_EN[refDate.getDay()];
 
     if (event.DayOfWeek === refDayName) {
-      // ═══ لو فيه StartDate محدد، اتأكد إن التاريخ الحالي >= StartDate ═══
-      if (event.StartDate && referenceDateISO < event.StartDate) return null;
       return dateToMinutes(referenceDateISO) + time;
     }
 
@@ -184,11 +184,7 @@ function getEventStartAbs(event, referenceDateISO) {
     const eventDate = new Date(refDate);
     eventDate.setDate(refDate.getDate() - diff);
 
-    const eventDateISO = formatDateISO(eventDate);
-
-    if (event.StartDate && eventDateISO < event.StartDate) return null;
-
-    return dateToMinutes(eventDateISO) + time;
+    return dateToMinutes(formatDateISO(eventDate)) + time;
   }
 
   return null;
@@ -201,22 +197,19 @@ function getEventEndAbs(event, referenceDateISO) {
   const type = String(event.Type || 'once').toLowerCase();
   const startTime = timeToMinutes(event.Time || '00:00');
   const endTime = timeToMinutes(event.EndTime || event.Time || '00:00') || startTime + 120;
-  const endDayOffset = Number(event.EndDayOffset) || 0;
 
   // ═══ فردي (once) ═══
   if (type === 'once') {
     const startDateStr = event.StartDate || event.Date || referenceDateISO;
     if (!startDateStr) return null;
 
-    // ═══ لو فيه EndDate ═══
+    // ═══ لو فيه EndDate → استخدمها ═══
     if (event.EndDate) {
       return dateToMinutes(event.EndDate) + endTime;
     }
 
-    // ═══ Fallback: EndDayOffset ═══
-    const endD = new Date(startDateStr + 'T00:00:00');
-    endD.setDate(endD.getDate() + endDayOffset);
-    return dateToMinutes(formatDateISO(endD)) + endTime;
+    // ═══ Fallback: نفس يوم البداية ═══
+    return dateToMinutes(startDateStr) + endTime;
   }
 
   // ═══ أسبوعي (weekly) ═══
@@ -224,20 +217,24 @@ function getEventEndAbs(event, referenceDateISO) {
     const startAbs = getEventStartAbs(event, referenceDateISO);
     if (startAbs === null) return null;
 
-    // ═══ لو فيه EndDate محدد (تاريخ النهاية للحدث الأسبوعي) ═══
-    if (event.EndDate) {
-      // ═══ احسب تاريخ بداية الحدث في الأسبوع ده ═══
-      const startDateISO = formatDateISOFromMinutes(startAbs);
-      // ═══ الفرق بين StartDate و EndDate ═══
-      const totalDays = Math.round(
-        (new Date(event.EndDate + 'T00:00:00') - new Date(startDateISO + 'T00:00:00')) / (1000 * 60 * 60 * 24)
-      );
-      if (totalDays < 0) return null;
-      return startAbs - startTime + totalDays * 1440 + endTime;
+    // ═══ احسب يوم النهاية من الأسبوع ═══
+    const startDayName = event.DayOfWeek;
+    const endDayName = event.EndDayOfWeek || event.DayOfWeek;
+
+    const startJsDay = DAY_NAMES_EN.indexOf(startDayName);
+    const endJsDay = DAY_NAMES_EN.indexOf(endDayName);
+
+    if (startJsDay === -1 || endJsDay === -1) return startAbs - startTime + endTime;
+
+    // ═══ فرق الأيام من البداية للنهاية (mod 7) ═══
+    let dayDiff = (endJsDay - startJsDay + 7) % 7;
+
+    // ═══ لو النهاية بعد البداية بأسبوع كامل (نادر) ═══
+    if (dayDiff === 0 && startJsDay !== endJsDay) {
+      dayDiff = 7;
     }
 
-    // ═══ Fallback: EndDayOffset ═══
-    return startAbs - startTime + endDayOffset * 1440 + endTime;
+    return startAbs - startTime + dayDiff * 1440 + endTime;
   }
 
   return null;
@@ -301,7 +298,7 @@ export async function getPersonDaySchedule(personId, dateISO) {
         eventTitle: event.Title || '',
         time: event.Time || '',
         endTime: event.EndTime || '',
-        endDayOffset: Number(event.EndDayOffset) || 0,
+        endDayOfWeek: event.EndDayOfWeek || '',
         method: att.Method || 'scanner'
       });
     });
@@ -364,14 +361,6 @@ function dateToMinutes(dateISO) {
   } catch (e) {
     return 0;
   }
-}
-
-function formatDateISOFromMinutes(minutes) {
-  const d = new Date(minutes * 60 * 1000);
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, '0');
-  const dd = String(d.getDate()).padStart(2, '0');
-  return `${y}-${m}-${dd}`;
 }
 
 function formatDateISO(date) {
