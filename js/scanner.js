@@ -1,6 +1,7 @@
 // ═══════════════════════════════════════════════════════
 //   Scanner (QR Attendance) — Events
 //   ⚡ محدّث: prevent duplicate + clear message + warning
+//   ⚡ محدّث: دعم الأحداث العابرة لمنتصف الليل (Overnight Events)
 // ═══════════════════════════════════════════════════════
 
 import {
@@ -153,8 +154,9 @@ function renderEventOptions() {
     let dayInfo = '';
     if (type === 'weekly') {
       dayInfo = getDayLabel(event.DayOfWeek);
+      if (event._isContinuation) dayInfo += ' (⬅️ مستمر)';
     } else {
-      dayInfo = 'اليوم';
+      dayInfo = event._isContinuation ? 'مستمر' : 'اليوم';
     }
 
     opt.textContent = `${typeIcon} ${event.Title} — ${dayInfo} — ${event.Time} - ${endTime}`;
@@ -215,8 +217,14 @@ function renderEventInfo(event) {
   let dateInfo = '';
   if (type === 'weekly') {
     dateInfo = 'كل ' + getDayLabel(event.DayOfWeek);
+    if (event._isContinuation) {
+      dateInfo += ' (⬅️ مستمر من اليوم السابق)';
+    }
   } else {
-    dateInfo = formatDateShort(event.Date);
+    dateInfo = formatDateShort(event.StartDate || event.Date);
+    if (event.EndDate && event.EndDate !== (event.StartDate || event.Date)) {
+      dateInfo += ` → ${formatDateShort(event.EndDate)}`;
+    }
   }
 
   info.innerHTML = `
@@ -336,7 +344,6 @@ async function processScan(decodedText) {
   console.log('📷 Scanned:', decodedText);
 
   try {
-    // ═══ Check 1: QR صالح؟ ═══
     const personId = extractPersonId(decodedText);
 
     if (!personId) {
@@ -349,7 +356,6 @@ async function processScan(decodedText) {
       return;
     }
 
-    // ═══ Check 2: الشخص موجود؟ ═══
     let person = peopleCache[personId];
 
     if (!person) {
@@ -369,7 +375,6 @@ async function processScan(decodedText) {
 
     const personName = getPersonFullName(person);
 
-    // ═══ Check 3: الشخص Active؟ ═══
     const personStatus = String(person.Status || '').toLowerCase();
     if (personStatus !== 'active') {
       await showResult({
@@ -382,7 +387,6 @@ async function processScan(decodedText) {
       return;
     }
 
-    // ═══ Check 4: الحدث موجود؟ ═══
     if (!selectedEvent) {
       await showResult({
         type: 'error',
@@ -393,7 +397,6 @@ async function processScan(decodedText) {
       return;
     }
 
-    // ═══ Check 5: الحدث مفتوح في الوقت الحالي؟ ═══
     const occurrenceDate = getTodayOccurrence(selectedEvent);
 
     if (!occurrenceDate) {
@@ -407,7 +410,6 @@ async function processScan(decodedText) {
       return;
     }
 
-    // ═══ Check 6: هل الموعد ملغي؟ ═══
     const cancelled = selectedEvent.CanceledOccurrences || [];
     if (cancelled.includes(occurrenceDate)) {
       await showResult({
@@ -420,7 +422,6 @@ async function processScan(decodedText) {
       return;
     }
 
-    // ═══ Check 7: هل الحضور مفتوح؟ ═══
     if (!isEventOpen(selectedEvent)) {
       await showResult({
         type: 'error',
@@ -432,7 +433,6 @@ async function processScan(decodedText) {
       return;
     }
 
-    // ═══ Check 8: هل فيه تعارض؟ ═══
     const conflictCheck = await checkEventConflict(
       personId,
       selectedEvent.id,
@@ -452,7 +452,6 @@ async function processScan(decodedText) {
       return;
     }
 
-    // ═══ Check 9: هل سجّل حضور بالفعل؟ ═══
     const alreadyRegistered = await checkAlreadyRegistered(
       personId,
       selectedEvent.id,
@@ -484,7 +483,6 @@ async function processScan(decodedText) {
       return;
     }
 
-    // ═══ كل الشروط صحيحة → سجّل الحضور ═══
     const attendanceData = {
       PersonID: personId,
       PersonName: personName || 'غير معروف',
@@ -593,49 +591,109 @@ function getEventEndTime(event) {
   return `${String(newH).padStart(2, '0')}:${String(newM).padStart(2, '0')}`;
 }
 
+// ═══════════════════════════════════════════════════════
+//   ⚡ Get Today Occurrence (يدعم الأحداث العابرة لمنتصف الليل)
+// ═══════════════════════════════════════════════════════
+
 function getTodayOccurrence(event) {
+  if (!event) return null;
+
   const today = new Date();
   today.setHours(0, 0, 0, 0);
-
+  const todayStr = formatDateISO(today);
   const type = String(event.Type || 'once').toLowerCase();
 
+  // ═══ 1️⃣ أحداث أسبوعية (weekly) ═══
   if (type === 'weekly') {
     const todayDay = getDayNameFromDate(today);
-    if (todayDay !== event.DayOfWeek) {
-      return null;
+    const startDayName = event.DayOfWeek;
+    const endDayName = event.EndDayOfWeek || event.DayOfWeek;
+
+    // ═══ النهاردة يوم البداية ═══
+    if (todayDay === startDayName) {
+      return todayStr;
     }
-    return formatDateISO(today);
+
+    // ═══ هل النهاردة ضمن الأيام الممتدة؟ ═══
+    const days = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+    const startJsDay = days.indexOf(startDayName);
+    const endJsDay = days.indexOf(endDayName);
+
+    if (startJsDay !== -1 && endJsDay !== -1 && startJsDay !== endJsDay) {
+      const todayJsDay = today.getDay();
+      const diffFromStart = (todayJsDay - startJsDay + 7) % 7;
+      let totalSpan = (endJsDay - startJsDay + 7) % 7;
+      if (totalSpan === 0) totalSpan = 7;
+
+      if (diffFromStart > 0 && diffFromStart <= totalSpan) {
+        return todayStr;
+      }
+    }
+
+    return null;
   }
 
-  if (event.Date === formatDateISO(today)) {
-    return formatDateISO(today);
+  // ═══ 2️⃣ أحداث فردية (once) ═══
+  if (type === 'once') {
+    const startDateStr = event.StartDate || event.Date;
+    if (!startDateStr) return null;
+
+    const endDateStr = event.EndDate || startDateStr;
+
+    if (todayStr >= startDateStr && todayStr <= endDateStr) {
+      return todayStr;
+    }
+
+    return null;
   }
 
   return null;
 }
 
-function isEventOpen(event) {
-  const today = new Date();
-  const occurrenceDate = getTodayOccurrence(event);
+// ═══════════════════════════════════════════════════════
+//   ⚡ Is Event Open (يدعم الأحداث العابرة لمنتصف الليل)
+// ═══════════════════════════════════════════════════════
 
+function isEventOpen(event) {
+  if (!event) return false;
+
+  const occurrenceDate = getTodayOccurrence(event);
   if (!occurrenceDate) return false;
 
-  const [sh, sm] = String(event.Time || '00:00').split(':').map(Number);
-  const eventStart = new Date(today);
-  eventStart.setHours(sh || 0, sm || 0, 0, 0);
+  const now = new Date();
 
-  const endTime = getEventEndTime(event);
-  const [eh, em] = String(endTime).split(':').map(Number);
-  const eventEnd = new Date(today);
-  eventEnd.setHours(eh || 0, em || 0, 0, 0);
+  const eventStartTime = event.Time || '00:00';
+  const eventEndTime = getEventEndTime(event);
+
+  const [sh, sm] = String(eventStartTime).split(':').map(Number);
+  const [eh, em] = String(eventEndTime).split(':').map(Number);
+
+  const startMinutes = (sh || 0) * 60 + (sm || 0);
+  const endMinutes = (eh || 0) * 60 + (em || 0);
+  const nowMinutes = now.getHours() * 60 + now.getMinutes();
 
   const openBefore = Number(settings.OpenBeforeMinutes || 30);
   const closeAfter = Number(settings.CloseAfterMinutes || 15);
 
-  const openTime = new Date(eventStart.getTime() - openBefore * 60 * 1000);
-  const closeTime = new Date(eventEnd.getTime() + closeAfter * 60 * 1000);
+  // ═══ هل الحدث بيعبر منتصف الليل؟ ═══
+  const isOvernight = endMinutes < startMinutes;
 
-  return today >= openTime && today <= closeTime;
+  if (isOvernight) {
+    const openTime = startMinutes - openBefore;
+    const closeTime = endMinutes + closeAfter;
+
+    // ═══ الوقت الحالي قبل منتصف الليل ═══
+    const inBeforeMidnight = nowMinutes >= openTime && nowMinutes <= 23 * 60 + 59;
+    // ═══ الوقت الحالي بعد منتصف الليل ═══
+    const inAfterMidnight = nowMinutes >= 0 && nowMinutes <= closeTime;
+
+    return inBeforeMidnight || inAfterMidnight;
+  } else {
+    const openTime = startMinutes - openBefore;
+    const closeTime = endMinutes + closeAfter;
+
+    return nowMinutes >= openTime && nowMinutes <= closeTime;
+  }
 }
 
 // ═══════════════════════════════════════════════════════
@@ -688,7 +746,6 @@ async function showResult({ type, title, message, person, playSound }) {
   const content = document.getElementById('resultContent');
   if (!content) return;
 
-  // ⚡ دعم 3 أنواع: success / warning / error
   const isSuccess = type === 'success';
   const isWarning = type === 'warning';
 
