@@ -1,7 +1,7 @@
 // ═══════════════════════════════════════════════════════
 //   Schedule (الجدول) — عرض شهري + أسبوعي + إدارة الأنماط
+//   ⚡ محدّث: دعم StartDate/EndDate/Time/EndTime لكل حدث (فردي وأسبوعي)
 //   ⚡ محدّث: Sync Events from Active Template
-//   ⚡ محدّث: دعم الأحداث الممتدة لليوم التالي (EndDayOffset)
 //   ⚡ محدّث: Properties + Active Template Banner + Image Slider
 //   ⚡ محدّث: GPS Location Picker for Locations Modal
 // ═══════════════════════════════════════════════════════
@@ -429,7 +429,6 @@ function renderMonthCell(date, currentMonth) {
     const isWeekly = String(e.Type || '').toLowerCase() === 'weekly';
 
     // ═══ ⚡ علامات الامتداد ═══
-    const endDayOffset = Number(e.EndDayOffset) || 0;
     let extendIcon = '';
     let extendClass = '';
 
@@ -439,7 +438,7 @@ function renderMonthCell(date, currentMonth) {
     } else if (e._isContinuation) {
       extendIcon = '⏳';
       extendClass = ' cont-mid';
-    } else if (e._isStartDay && endDayOffset > 0) {
+    } else if (e._isStartDay && !e._isEndDay) {
       extendIcon = '🌙';
       extendClass = ' cont-start';
     }
@@ -531,14 +530,13 @@ function renderWeekEventCard(event) {
   const isWeekly = String(event.Type || '').toLowerCase() === 'weekly';
 
   // ═══ ⚡ علامة الامتداد ═══
-  const endDayOffset = Number(event.EndDayOffset) || 0;
   let extendBadge = '';
   if (event._isContinuation && event._isEndDay) {
     extendBadge = '<span class="sch-extend-badge end">⬅️ ينتهي</span>';
   } else if (event._isContinuation) {
     extendBadge = `<span class="sch-extend-badge mid">⏳ مستمر (يوم ${event._dayOffset})</span>`;
-  } else if (event._isStartDay && endDayOffset > 0) {
-    extendBadge = `<span class="sch-extend-badge start">🌙 يمتد ${endDayOffset} يوم</span>`;
+  } else if (event._isStartDay && !event._isEndDay) {
+    extendBadge = `<span class="sch-extend-badge start">🌙 يمتد</span>`;
   }
 
   const stats = getEventAttendeesStats(event);
@@ -581,7 +579,7 @@ function renderWeekEventCard(event) {
 }
 
 // ═══════════════════════════════════════════════════════
-//   Get Events For Date (⚡ محدّث: يدعم الامتداد)
+//   ⚡ Get Events For Date (يدعم StartDate/EndDate/Time/EndTime)
 // ═══════════════════════════════════════════════════════
 
 function getEventsForDate(date) {
@@ -595,37 +593,44 @@ function getEventsForDate(date) {
     if (status !== 'active') continue;
 
     const type = String(e.Type || 'once').toLowerCase();
-    const endDayOffset = Number(e.EndDayOffset) || 0;
 
-    // ═══ 1️⃣ أحداث أسبوعية ═══
+    // ═══ 1️⃣ أحداث أسبوعية (weekly) ═══
     if (type === 'weekly') {
       const startDayName = e.DayOfWeek;
 
-      // ═══ هل النهاردة يوم البداية؟ ═══
+      // ═══ النهاردة يوم البداية؟ ═══
       if (startDayName === dayName) {
+        if (e.StartDate && dateISO < e.StartDate) continue;
+
+        // ═══ هل الحدث يمتد لأيام إضافية؟ (EndDate أو EndDayOffset) ═══
+        const extendsBeyondDay = checkIfWeeklyExtends(e, dateISO);
+
         result.push({
           ...e,
           _isStartDay: true,
-          _isEndDay: endDayOffset === 0,
+          _isEndDay: !extendsBeyondDay,
           _isContinuation: false,
           _dayOffset: 0
         });
         continue;
       }
 
-      // ═══ هل النهاردة في الأيام الممتدة؟ ═══
-      if (endDayOffset > 0) {
-        const startJsDay = DAYS_OF_WEEK.find(d => d.value === startDayName)?.jsDay;
-        if (startJsDay === undefined) continue;
+      // ═══ النهاردة يوم تاني في الأسبوع — هل هو ضمن الامتداد؟ ═══
+      const startJsDay = DAYS_OF_WEEK.find(d => d.value === startDayName)?.jsDay;
+      if (startJsDay === undefined) continue;
 
-        const currentJsDay = date.getDay();
-        const diff = (currentJsDay - startJsDay + 7) % 7;
+      const currentJsDay = date.getDay();
+      const diff = (currentJsDay - startJsDay + 7) % 7;
 
-        if (diff > 0 && diff <= endDayOffset) {
+      if (diff > 0) {
+        if (e.StartDate && dateISO < e.StartDate) continue;
+
+        const maxExtend = getWeeklyMaxExtendDays(e, dateISO);
+        if (diff <= maxExtend) {
           result.push({
             ...e,
             _isStartDay: false,
-            _isEndDay: diff === endDayOffset,
+            _isEndDay: diff === maxExtend,
             _isContinuation: true,
             _dayOffset: diff
           });
@@ -636,30 +641,45 @@ function getEventsForDate(date) {
 
     // ═══ 2️⃣ أحداث فردية (once) ═══
     if (type === 'once') {
-      if (!e.Date) continue;
+      const startDateStr = e.StartDate || e.Date;
+      if (!startDateStr) continue;
 
-      const startDate = new Date(e.Date + 'T00:00:00');
+      const startDate = new Date(startDateStr + 'T00:00:00');
       if (isNaN(startDate.getTime())) continue;
 
       const currentDate = new Date(dateISO + 'T00:00:00');
       if (isNaN(currentDate.getTime())) continue;
 
-      const diffMs = currentDate - startDate;
-      const diffDays = Math.round(diffMs / (1000 * 60 * 60 * 24));
+      // ═══ حساب EndDate ═══
+      let endDateStr = e.EndDate || '';
+      if (!endDateStr) {
+        const endDayOffset = Number(e.EndDayOffset) || 0;
+        const endD = new Date(startDate);
+        endD.setDate(endD.getDate() + endDayOffset);
+        endDateStr = formatDateISO(endD);
+      }
+
+      const endDate = new Date(endDateStr + 'T00:00:00');
+      if (isNaN(endDate.getTime())) continue;
+
+      if (currentDate < startDate || currentDate > endDate) continue;
+
+      const diffDays = Math.round((currentDate - startDate) / (1000 * 60 * 60 * 24));
+      const totalDays = Math.round((endDate - startDate) / (1000 * 60 * 60 * 24));
 
       if (diffDays === 0) {
         result.push({
           ...e,
           _isStartDay: true,
-          _isEndDay: endDayOffset === 0,
+          _isEndDay: totalDays === 0,
           _isContinuation: false,
           _dayOffset: 0
         });
-      } else if (diffDays > 0 && diffDays <= endDayOffset) {
+      } else {
         result.push({
           ...e,
           _isStartDay: false,
-          _isEndDay: diffDays === endDayOffset,
+          _isEndDay: diffDays === totalDays,
           _isContinuation: true,
           _dayOffset: diffDays
         });
@@ -667,7 +687,6 @@ function getEventsForDate(date) {
     }
   }
 
-  // ═══ ترتيب: البداية الأول، بعدين المستمرة ═══
   result.sort((a, b) => {
     if (a._isContinuation !== b._isContinuation) {
       return a._isContinuation ? 1 : -1;
@@ -676,6 +695,36 @@ function getEventsForDate(date) {
   });
 
   return result;
+}
+
+// ═══ Helpers للامتداد ═══
+
+function checkIfWeeklyExtends(event, dateISO) {
+  // ═══ لو فيه EndDate محدد ═══
+  if (event.EndDate) {
+    return event.EndDate > dateISO;
+  }
+
+  // ═══ لو فيه EndDayOffset ═══
+  const offset = Number(event.EndDayOffset) || 0;
+  return offset > 0;
+}
+
+function getWeeklyMaxExtendDays(event, dateISO) {
+  const offset = Number(event.EndDayOffset) || 0;
+  if (offset > 0) return offset;
+
+  if (event.EndDate) {
+    try {
+      const startDate = new Date(dateISO + 'T00:00:00');
+      const endDate = new Date(event.EndDate + 'T00:00:00');
+      return Math.max(0, Math.round((endDate - startDate) / (1000 * 60 * 60 * 24)));
+    } catch (e) {
+      return 0;
+    }
+  }
+
+  return 0;
 }
 
 // ═══════════════════════════════════════════════════════
@@ -754,14 +803,13 @@ window.openDayEventsModal = function(dateISO) {
       const stats = getEventAttendeesStats(e);
 
       // ═══ ⚡ علامة الامتداد ═══
-      const endDayOffset = Number(e.EndDayOffset) || 0;
       let extendBadge = '';
       if (e._isContinuation && e._isEndDay) {
         extendBadge = '<span class="sch-extend-badge end">⬅️ ينتهي</span>';
       } else if (e._isContinuation) {
         extendBadge = `<span class="sch-extend-badge mid">⏳ مستمر (يوم ${e._dayOffset})</span>`;
-      } else if (e._isStartDay && endDayOffset > 0) {
-        extendBadge = `<span class="sch-extend-badge start">🌙 يمتد ${endDayOffset} يوم</span>`;
+      } else if (e._isStartDay && !e._isEndDay) {
+        extendBadge = `<span class="sch-extend-badge start">🌙 يمتد</span>`;
       }
 
       const scope = String(e.RegistrationScope || 'all').toLowerCase();
@@ -862,21 +910,21 @@ window.openEventAttendeesModal = function(eventId) {
   const locInfo = getEventLocationText(event);
 
   const type = String(event.Type || 'once').toLowerCase();
-  const endDayOffset = Number(event.EndDayOffset) || 0;
   let dateLine = '';
+
   if (type === 'weekly') {
     const dayLabel = DAYS_OF_WEEK.find(d => d.value === event.DayOfWeek)?.label || '';
     dateLine = `كل ${dayLabel}`;
-    if (endDayOffset > 0) {
-      dateLine += ` (يمتد ${endDayOffset} يوم)`;
-    }
-  } else if (event.Date) {
-    const d = new Date(event.Date + 'T00:00:00');
-    dateLine = `${d.getDate()} ${MONTHS_AR[d.getMonth()]} ${d.getFullYear()}`;
-    if (endDayOffset > 0) {
-      const endDate = new Date(d);
-      endDate.setDate(d.getDate() + endDayOffset);
-      dateLine += ` → ${endDate.getDate()} ${MONTHS_AR[endDate.getMonth()]}`;
+    if (event.StartDate) dateLine += ` — من ${formatDateShort(event.StartDate)}`;
+    if (event.EndDate) dateLine += ` إلى ${formatDateShort(event.EndDate)}`;
+    else if (Number(event.EndDayOffset) > 0) dateLine += ` (يمتد ${event.EndDayOffset} يوم)`;
+  } else if (event.StartDate || event.Date) {
+    const startDateStr = event.StartDate || event.Date;
+    dateLine = formatDateShort(startDateStr);
+    if (event.EndDate) {
+      dateLine += ` → ${formatDateShort(event.EndDate)}`;
+    } else if (Number(event.EndDayOffset) > 0) {
+      dateLine += ` (يمتد ${event.EndDayOffset} يوم)`;
     }
   }
 
@@ -1114,7 +1162,6 @@ function getEventAttendees(event) {
 
   return attendees;
 }
-
 // ═══════════════════════════════════════════════════════
 //   2. Locations View
 // ═══════════════════════════════════════════════════════
@@ -1357,15 +1404,17 @@ async function syncEventsFromActiveTemplate(templateId) {
     for (const ev of dayEvents) {
       if (!ev.Title || !ev.Time) continue;
 
-      const endDayOffset = Number(ev.EndDayOffset) || 0;
+      const eventType = String(ev.Type || 'weekly').toLowerCase();
 
       const eventData = {
         Title: ev.Title,
-        Type: 'weekly',
-        DayOfWeek: day.value,
+        Type: eventType,                           // ⚡ weekly / once
+        DayOfWeek: day.value,                      // ⚡ للأسبوعي
+        StartDate: ev.StartDate || '',             // ⚡ جديد
+        EndDate: ev.EndDate || '',                 // ⚡ جديد
         Time: ev.Time,
         EndTime: ev.EndTime || getEventEndTime(ev),
-        EndDayOffset: endDayOffset,
+        EndDayOffset: Number(ev.EndDayOffset) || 0, // ⚡ للتوافق مع القديم
         EventTypeID: ev.EventTypeID || '',
         RegistrationScope: ev.RegistrationScope || 'all',
         RegistrationPersonIDs: ev.RegistrationPersonIDs || [],
@@ -1482,18 +1531,30 @@ function renderTemplateCard(template, isOwner, isViewer) {
               <div class="sch-template-day-content" style="display:none;">
                 ${dayEvents.length === 0 ? `
                   <div class="sch-tpl-day-empty">لا يوجد أحداث في هذا اليوم</div>
-                ` : dayEvents.map((e, idx) => `
-                  <div class="sch-tpl-event-item">
-                    <div class="sch-tpl-event-header">
-                      <strong>${escapeHtml(e.Title || '')}</strong>
-                      ${Number(e.EndDayOffset) > 0 ? `<span class="sch-extend-badge start">🌙 +${e.EndDayOffset}</span>` : ''}
+                ` : dayEvents.map((e, idx) => {
+                  const isWeekly = String(e.Type || 'weekly').toLowerCase() === 'weekly';
+                  const typeBadge = isWeekly ? '🔄' : '⭐';
+                  const dateLine = !isWeekly && e.StartDate
+                    ? `<span>📅 ${formatDateShort(e.StartDate)}${e.EndDate ? ` → ${formatDateShort(e.EndDate)}` : ''}</span>`
+                    : (e.StartDate || e.EndDate ? `<span>📅 ${e.StartDate ? formatDateShort(e.StartDate) : '...'}${e.EndDate ? ` → ${formatDateShort(e.EndDate)}` : ''}</span>` : '');
+                  const endOffsetBadge = Number(e.EndDayOffset) > 0
+                    ? `<span class="sch-extend-badge start">🌙 +${e.EndDayOffset}</span>`
+                    : '';
+
+                  return `
+                    <div class="sch-tpl-event-item">
+                      <div class="sch-tpl-event-header">
+                        <strong>${typeBadge} ${escapeHtml(e.Title || '')}</strong>
+                        ${endOffsetBadge}
+                      </div>
+                      <div class="sch-tpl-event-info">
+                        <span>🕐 ${e.Time || '-'} - ${e.EndTime || '-'}</span>
+                        ${dateLine}
+                        <span>👥 ${getScopeLabel(e.RegistrationScope)}</span>
+                      </div>
                     </div>
-                    <div class="sch-tpl-event-info">
-                      <span>🕐 ${e.Time || '-'} - ${e.EndTime || '-'}</span>
-                      <span>👥 ${getScopeLabel(e.RegistrationScope)}</span>
-                    </div>
-                  </div>
-                `).join('')}
+                  `;
+                }).join('')}
               </div>
             </div>
           `;
@@ -2496,7 +2557,12 @@ function renderTemplateEventEditor(dayValue, idx, event) {
   `).join('');
 
   const scope = String(event.RegistrationScope || 'all').toLowerCase();
-  const endDayOffset = Number(event.EndDayOffset) || 0;
+  const isWeekly = String(event.Type || 'weekly').toLowerCase() === 'weekly';
+
+  const startDate = event.StartDate || '';
+  const endDate = event.EndDate || '';
+  const time = event.Time || '08:00';
+  const endTime = event.EndTime || '10:00';
 
   return `
     <div class="tpl-event-editor" data-day="${dayValue}" data-idx="${idx}">
@@ -2508,45 +2574,58 @@ function renderTemplateEventEditor(dayValue, idx, event) {
         </div>
       </div>
 
+      <!-- ═══ ⚡ نوع الحدث (فردي / أسبوعي) ═══ -->
       <div class="tpl-event-row tpl-event-row-2">
         <div class="tpl-event-field">
-          <label>من *</label>
-          <input type="time" value="${event.Time || '08:00'}"
-                 onchange="updateTemplateEvent('${dayValue}', ${idx}, 'Time', this.value)" />
-        </div>
-        <div class="tpl-event-field">
-          <label>إلى *</label>
-          <input type="time" value="${event.EndTime || '10:00'}"
-                 onchange="updateTemplateEvent('${dayValue}', ${idx}, 'EndTime', this.value)" />
-        </div>
-      </div>
-
-      <!-- ═══ ⚡ جديد: يمتد لليوم التالي ═══ -->
-      <div class="tpl-event-row tpl-event-row-2">
-        <div class="tpl-event-field">
-          <label>يمتد لـ (أيام إضافية)</label>
-          <select onchange="updateTemplateEvent('${dayValue}', ${idx}, 'EndDayOffset', Number(this.value))">
-            <option value="0" ${endDayOffset === 0 ? 'selected' : ''}>نفس اليوم</option>
-            <option value="1" ${endDayOffset === 1 ? 'selected' : ''}>🌙 لليوم التالي (+1)</option>
-            <option value="2" ${endDayOffset === 2 ? 'selected' : ''}>🌙🌙 ليومين (+2)</option>
-            <option value="3" ${endDayOffset === 3 ? 'selected' : ''}>🌙🌙🌙 لـ3 أيام (+3)</option>
+          <label>نوع الحدث *</label>
+          <select onchange="updateTemplateEvent('${dayValue}', ${idx}, 'Type', this.value); refreshTemplateDay('${dayValue}')">
+            <option value="weekly" ${isWeekly ? 'selected' : ''}>🔄 أسبوعي (كل ${DAYS_OF_WEEK.find(d => d.value === dayValue)?.label || ''})</option>
+            <option value="once" ${!isWeekly ? 'selected' : ''}>⭐ فردي (مرة واحدة)</option>
           </select>
         </div>
         <div class="tpl-event-field">
-          <label>&nbsp;</label>
-          <div style="font-size:12px;color:#64748b;padding:8px 0;">
-            ${endDayOffset > 0 ? `🌙 ينتهي بعد ${endDayOffset} يوم` : '✅ نفس اليوم'}
-          </div>
-        </div>
-      </div>
-
-      <div class="tpl-event-row tpl-event-row-2">
-        <div class="tpl-event-field">
-          <label>النوع *</label>
+          <label>النوع (EventType)</label>
           <select onchange="updateTemplateEvent('${dayValue}', ${idx}, 'EventTypeID', this.value)">
             ${eventTypesOptions}
           </select>
         </div>
+      </div>
+
+      <!-- ═══ ⚡ تاريخ ووقت البداية ═══ -->
+      <div class="tpl-event-row tpl-event-row-2">
+        <div class="tpl-event-field">
+          <label>📅 تاريخ البداية ${isWeekly ? '(اختياري)' : '*'}</label>
+          <input type="date" value="${startDate}"
+                 ${isWeekly ? '' : 'required'}
+                 onchange="updateTemplateEvent('${dayValue}', ${idx}, 'StartDate', this.value)" />
+          ${isWeekly ? '<small style="color:#64748b;font-size:10px;">اتركه فاضي = يبدأ من أول أسبوع</small>' : ''}
+        </div>
+        <div class="tpl-event-field">
+          <label>🕐 وقت البداية *</label>
+          <input type="time" value="${time}"
+                 onchange="updateTemplateEvent('${dayValue}', ${idx}, 'Time', this.value)" />
+        </div>
+      </div>
+
+      <!-- ═══ ⚡ تاريخ ووقت النهاية ═══ -->
+      <div class="tpl-event-row tpl-event-row-2">
+        <div class="tpl-event-field">
+          <label>📅 تاريخ النهاية ${isWeekly ? '(اختياري)' : '*'}</label>
+          <input type="date" value="${endDate}"
+                 min="${startDate}"
+                 ${isWeekly ? '' : 'required'}
+                 onchange="updateTemplateEvent('${dayValue}', ${idx}, 'EndDate', this.value)" />
+          ${isWeekly ? '<small style="color:#64748b;font-size:10px;">اتركه فاضي = ينتهي في نفس اليوم</small>' : ''}
+        </div>
+        <div class="tpl-event-field">
+          <label>🕐 وقت النهاية *</label>
+          <input type="time" value="${endTime}"
+                 onchange="updateTemplateEvent('${dayValue}', ${idx}, 'EndTime', this.value)" />
+        </div>
+      </div>
+
+      <!-- ═══ ⚡ التسجيل ═══ -->
+      <div class="tpl-event-row tpl-event-row-2">
         <div class="tpl-event-field">
           <label>التسجيل *</label>
           <select onchange="updateTemplateEvent('${dayValue}', ${idx}, 'RegistrationScope', this.value)">
@@ -2554,6 +2633,14 @@ function renderTemplateEventEditor(dayValue, idx, event) {
             <option value="specific" ${scope === 'specific' ? 'selected' : ''}>👥 لقائمة محددة</option>
             <option value="optional" ${scope === 'optional' ? 'selected' : ''}>🟢 اختياري</option>
           </select>
+        </div>
+        <div class="tpl-event-field">
+          <label>&nbsp;</label>
+          <div style="font-size:11px;color:#64748b;padding:8px 0;">
+            ${isWeekly 
+              ? `🔄 يتكرر كل ${DAYS_OF_WEEK.find(d => d.value === dayValue)?.label || ''}` 
+              : '⭐ يظهر مرة واحدة بس'}
+          </div>
         </div>
       </div>
 
@@ -2567,9 +2654,11 @@ window.addTemplateDayEvent = function(dayValue) {
 
   templateDaysState[dayValue].push({
     Title: '',
+    Type: 'weekly',        // ⚡ افتراضي: أسبوعي
+    StartDate: '',
     Time: '08:00',
+    EndDate: '',
     EndTime: '10:00',
-    EndDayOffset: 0,
     EventTypeID: schEventTypes[0]?.id || '',
     RegistrationScope: 'all',
     LocationMode: 'any',
@@ -2625,8 +2714,21 @@ window.saveTemplate = async function() {
   DAYS_OF_WEEK.forEach(d => {
     const events = templateDaysState[d.value] || [];
     events.forEach((e, idx) => {
-      if (!e.Title) { alert(`⚠️ في ${d.label}: الحدث ${idx + 1} بدون عنوان`); hasError = true; }
-      if (!e.Time || !e.EndTime) { alert(`⚠️ في ${d.label}: الحدث ${idx + 1} بدون وقت`); hasError = true; }
+      if (!e.Title) { alert(`⚠️ في ${d.label}: الحدث ${idx + 1} بدون عنوان`); hasError = true; return; }
+      if (!e.Time || !e.EndTime) { alert(`⚠️ في ${d.label}: الحدث ${idx + 1} بدون وقت`); hasError = true; return; }
+
+      const type = String(e.Type || 'weekly').toLowerCase();
+
+      if (type === 'once') {
+        if (!e.StartDate) { alert(`⚠️ في ${d.label}: الحدث ${idx + 1} (فردي) لازم يكون له تاريخ بداية`); hasError = true; return; }
+        if (!e.EndDate) { alert(`⚠️ في ${d.label}: الحدث ${idx + 1} (فردي) لازم يكون له تاريخ نهاية`); hasError = true; return; }
+        if (e.EndDate < e.StartDate) { alert(`⚠️ في ${d.label}: الحدث ${idx + 1} — تاريخ النهاية قبل البداية`); hasError = true; return; }
+      }
+
+      if (type === 'weekly' && e.StartDate && e.EndDate && e.EndDate < e.StartDate) {
+        alert(`⚠️ في ${d.label}: الحدث ${idx + 1} — تاريخ النهاية قبل البداية`);
+        hasError = true;
+      }
     });
   });
 
