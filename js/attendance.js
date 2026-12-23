@@ -1,6 +1,7 @@
 // ═══════════════════════════════════════════════════════
 //   Attendance Viewer + Manual Attendance + Conflict Check
 //   ⚡ محدّث: تعديل + حذف أي سجل + Audit Log
+//   ⚡ محدّث: دعم الأحداث اللي بتعبر منتصف الليل (Overnight Events)
 // ═══════════════════════════════════════════════════════
 
 import {
@@ -408,7 +409,6 @@ function renderAttendanceTable() {
     const timeStr = scanDate ? formatTimeShort(scanDate) : '-';
     const locationName = record.Location?.name || '-';
 
-    // ⚡ Check if edited
     const editedBadge = record.Edited
       ? '<span class="att-edited-badge" title="تم التعديل">✏️ معدّل</span>'
       : '';
@@ -731,7 +731,6 @@ window.openEditAttendanceModal = function(recordId) {
 
   const scanDate = parseDate(record.ScanTime);
 
-  // ⚡ القيم الحالية
   const currentDate = scanDate ? formatDateISO(scanDate) : '';
   const currentTime = scanDate ? formatTimeShort(scanDate) : '00:00';
   const currentEventId = record.EventID || '';
@@ -747,7 +746,6 @@ window.openEditAttendanceModal = function(recordId) {
 
   const eventsList = Object.values(attEvents)
     .filter(e => {
-      // ⚡ نعرض الأحداث النشطة + الحدث الحالي
       const isActive = String(e.Status || 'active').toLowerCase() === 'active';
       return isActive || e.id === currentEventId;
     })
@@ -762,7 +760,6 @@ window.openEditAttendanceModal = function(recordId) {
 
       <div class="modal-body" style="overflow-y:auto;flex:1;">
 
-        <!-- ═══ معلومات الشخص (للقراءة فقط) ═══ -->
         <div class="edit-att-person-box">
           ${person?.PhotoURL 
             ? `<img src="${person.PhotoURL}" class="edit-att-person-avatar" alt="" />`
@@ -774,7 +771,6 @@ window.openEditAttendanceModal = function(recordId) {
           </div>
         </div>
 
-        <!-- ═══ الحقول القابلة للتعديل ═══ -->
         <div class="form-row">
           <label>🎯 الحدث *</label>
           <select id="editAtt_EventID">
@@ -810,7 +806,6 @@ window.openEditAttendanceModal = function(recordId) {
           <p class="hint">⚠️ السبب مهم عشان يتسجل في السجلات</p>
         </div>
 
-        <!-- ═══ معلومات إضافية (للقراءة فقط) ═══ -->
         <div class="edit-att-info-box">
           <div class="edit-att-info-row">
             <span class="edit-att-info-label">الطريقة:</span>
@@ -875,7 +870,6 @@ window.saveAttendanceEdit = async function(recordId) {
   const newStatus = document.getElementById('editAtt_Status')?.value || 'present';
   const editNote = document.getElementById('editAtt_EditNote')?.value.trim() || '';
 
-  // ╡ Validations
   if (!newEventId) { alert('⚠️ اختر الحدث'); return; }
   if (!newDate) { alert('⚠️ اختر التاريخ'); return; }
   if (!newTime) { alert('⚠️ اختر الوقت'); return; }
@@ -888,7 +882,6 @@ window.saveAttendanceEdit = async function(recordId) {
   }
 
   try {
-    // ⚡ Snapshot قبل التعديل
     const beforeData = {
       EventID: record.EventID,
       EventTitle: record.EventTitle || '',
@@ -897,7 +890,6 @@ window.saveAttendanceEdit = async function(recordId) {
       Status: record.Status || 'present'
     };
 
-    // ⚡ البيانات الجديدة
     const newScanTime = new Date(newDate + 'T' + newTime + ':00').toISOString();
     const newEvent = attEvents[newEventId];
 
@@ -909,7 +901,6 @@ window.saveAttendanceEdit = async function(recordId) {
       Status: newStatus
     };
 
-    // ⚡ التحقق من التكرار (لو الحدث أو التاريخ اتغير)
     const eventChanged = record.EventID !== newEventId;
     const dateChanged = record.OccurrenceDate !== newDate;
 
@@ -922,7 +913,6 @@ window.saveAttendanceEdit = async function(recordId) {
       );
       const dupSnap = await getDocs(dupQ);
 
-      // ⚡ نستثني نفس السجل
       const others = dupSnap.docs.filter(d => d.id !== recordId);
 
       if (others.length > 0) {
@@ -931,7 +921,6 @@ window.saveAttendanceEdit = async function(recordId) {
         return;
       }
 
-      // ⚡ فحص التعارض
       const conflictCheck = await checkEventConflict(
         record.PersonID,
         newEventId,
@@ -953,7 +942,6 @@ window.saveAttendanceEdit = async function(recordId) {
       }
     }
 
-    // ⚡ التحديث
     await updateDoc(doc(db, COLLECTIONS.ATTENDANCE, recordId), {
       EventID: newEventId,
       EventTitle: newEvent?.Title || '',
@@ -962,19 +950,16 @@ window.saveAttendanceEdit = async function(recordId) {
       ScanTime: newScanTime,
       Status: newStatus,
 
-      // ⚡ معلومات التعديل
       Edited: true,
       EditedAt: new Date().toISOString(),
       EditedBy: attCurrentUser?.email || '',
       EditedByName: attCurrentUser?.name || attCurrentUser?.email || '',
       EditNote: editNote,
 
-      // ⚡ Snapshot قبل/بعد
       PreviousData: beforeData,
       NewData: afterData
     });
 
-    // ⚡ Audit Log
     if (typeof window.logAction === 'function') {
       try {
         await window.logAction({
@@ -995,7 +980,6 @@ window.saveAttendanceEdit = async function(recordId) {
     alert('✅ تم التعديل بنجاح');
     closeEditAttModal();
 
-    // ⚡ إعادة تحميل الصفحة
     await loadAttendancePage(document.getElementById('contentArea'));
 
   } catch (err) {
@@ -1031,7 +1015,6 @@ window.deleteAttendanceRecord = async function(recordId) {
   const eventTitle = record.EventTitle || attEvents[record.EventID]?.Title || '-';
   const dateStr = record.OccurrenceDate || '-';
 
-  // ⚡ اطلب سبب الحذف
   const reason = prompt(
     `⚠️ حذف سجل الحضور؟\n\n` +
     `👤 ${personName}\n` +
@@ -1046,7 +1029,6 @@ window.deleteAttendanceRecord = async function(recordId) {
   }
 
   try {
-    // ⚡ Snapshot قبل الحذف
     const deletedSnapshot = {
       PersonID: record.PersonID,
       PersonName: record.PersonName || personName,
@@ -1063,7 +1045,6 @@ window.deleteAttendanceRecord = async function(recordId) {
 
     await deleteDoc(doc(db, COLLECTIONS.ATTENDANCE, recordId));
 
-    // ⚡ Audit Log
     if (typeof window.logAction === 'function') {
       try {
         await window.logAction({
@@ -1249,7 +1230,7 @@ function onManualDateChange() {
 }
 
 // ═══════════════════════════════════════════════════════
-//   ⚡ Get Events For Date
+//   ⚡ Get Events For Date (يدعم الأحداث العابرة لمنتصف الليل)
 // ═══════════════════════════════════════════════════════
 
 function getEventsForDate(dateISO) {
@@ -1260,12 +1241,48 @@ function getEventsForDate(dateISO) {
   const once = [];
 
   Object.values(attEvents).forEach(e => {
+    const status = String(e.Status || 'active').toLowerCase();
+    if (status !== 'active') return;
+
     const type = String(e.Type || 'once').toLowerCase();
 
     if (type === 'weekly') {
-      if (e.DayOfWeek === dayName) weekly.push(e);
+      if (e.DayOfWeek === dayName) {
+        weekly.push({ ...e, _isStartDay: true });
+        return;
+      }
+
+      // ═══ ⚡ هل الحدث بدأ في يوم سابق وامتد لليوم ده؟ ═══
+      const endDayName = e.EndDayOfWeek || e.DayOfWeek;
+      const endJsDay = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'].indexOf(endDayName);
+      const startJsDay = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'].indexOf(e.DayOfWeek);
+
+      if (startJsDay !== -1 && endJsDay !== -1 && startJsDay !== endJsDay) {
+        const currentJsDay = d.getDay();
+        const diffFromStart = (currentJsDay - startJsDay + 7) % 7;
+        let totalSpan = (endJsDay - startJsDay + 7) % 7;
+        if (totalSpan === 0) totalSpan = 7;
+
+        if (diffFromStart > 0 && diffFromStart <= totalSpan) {
+          weekly.push({ ...e, _isStartDay: false, _isContinuation: true });
+        }
+      }
     } else if (type === 'once') {
-      if (e.Date === dateISO) once.push(e);
+      const startDateStr = e.StartDate || e.Date;
+      if (!startDateStr) return;
+
+      const startDate = new Date(startDateStr + 'T00:00:00');
+      if (isNaN(startDate.getTime())) return;
+
+      const currentDate = new Date(dateISO + 'T00:00:00');
+      const endDateStr = e.EndDate || startDateStr;
+      const endDate = new Date(endDateStr + 'T00:00:00');
+      if (isNaN(endDate.getTime())) return;
+
+      if (currentDate >= startDate && currentDate <= endDate) {
+        const diffDays = Math.round((currentDate - startDate) / (1000 * 60 * 60 * 24));
+        once.push({ ...e, _isStartDay: diffDays === 0, _isContinuation: diffDays > 0 });
+      }
     }
   });
 
@@ -1289,6 +1306,7 @@ function renderManualEventItem(event) {
         <div class="manual-event-title">
           ${escapeHtml(event.Title || '')}
           ${isInactive ? '<span class="manual-event-inactive-badge">⏸️ معطّل</span>' : ''}
+          ${event._isContinuation ? '<span class="manual-event-inactive-badge">⬅️ مستمر</span>' : ''}
         </div>
         <div class="manual-event-time">🕐 ${event.Time || '-'} - ${endTime}</div>
       </div>
@@ -1309,6 +1327,10 @@ window.selectManualEvent = function(eventId) {
   showManualTimeField(event);
 };
 
+// ═══════════════════════════════════════════════════════
+//   ⚡ Manual Time Field (يدعم الأحداث العابرة لمنتصف الليل)
+// ═══════════════════════════════════════════════════════
+
 function showManualTimeField(event) {
   const timeWrap = document.getElementById('manualTimeWrap');
   const timeInput = document.getElementById('manual_Time');
@@ -1325,15 +1347,30 @@ function showManualTimeField(event) {
   const openTime = addMinutes(eventStartTime, -openBefore);
   const closeTime = addMinutes(eventEndTime, closeAfter);
 
+  const startMinutes = timeToMinutes(eventStartTime);
+  const endMinutes = timeToMinutes(eventEndTime);
+  const isOvernight = endMinutes < startMinutes;
+
   timeWrap.style.display = 'block';
-  timeInput.min = openTime;
-  timeInput.max = closeTime;
   timeInput.value = eventStartTime;
 
-  timeHint.innerHTML = `
-    💡 الوقت المسموح: <strong>${openTime}</strong> → <strong>${closeTime}</strong>
-    <br><small>(فتح التسجيل قبل ${openBefore} دقيقة + إغلاق بعد ${closeAfter} دقيقة)</small>
-  `;
+  if (isOvernight) {
+    timeInput.removeAttribute('min');
+    timeInput.removeAttribute('max');
+
+    timeHint.innerHTML = `
+      💡 الحدث بيعبر منتصف الليل 🌙<br>
+      🕐 البداية: <strong>${eventStartTime}</strong> → النهاية: <strong>${eventEndTime}</strong> (اليوم التالي)<br>
+      ⏰ التسجيل متاح من <strong>${openTime}</strong> (قبل البداية بـ ${openBefore} دقيقة) لحد <strong>${closeTime}</strong> (بعد النهاية بـ ${closeAfter} دقيقة)
+    `;
+  } else {
+    timeInput.min = openTime;
+    timeInput.max = closeTime;
+    timeHint.innerHTML = `
+      💡 الوقت المسموح: <strong>${openTime}</strong> → <strong>${closeTime}</strong>
+      <br><small>(فتح التسجيل قبل ${openBefore} دقيقة + إغلاق بعد ${closeAfter} دقيقة)</small>
+    `;
+  }
 }
 
 // ═══════════════════════════════════════════════════════
@@ -1470,7 +1507,7 @@ window.closeManualAttModal = function() {
 };
 
 // ═══════════════════════════════════════════════════════
-//   ⚡ Manual Attendance — Save
+//   ⚡ Manual Attendance — Save (يدعم الأحداث العابرة لمنتصف الليل)
 // ═══════════════════════════════════════════════════════
 
 window.saveManualAttendance = async function() {
@@ -1505,7 +1542,7 @@ window.saveManualAttendance = async function() {
     return;
   }
 
-  // ⚡ التحقق من الوقت
+  // ═══ ⚡ التحقق من الوقت (يدعم الأحداث العابرة لمنتصف الليل) ═══
   const eventStartTime = event.Time || '00:00';
   const eventEndTime = getEventEndTime(event);
 
@@ -1516,13 +1553,34 @@ window.saveManualAttendance = async function() {
   const closeTime = addMinutes(eventEndTime, closeAfter);
 
   const timeMinutes = timeToMinutes(timeStr);
+  const startMinutes = timeToMinutes(eventStartTime);
+  const endMinutes = timeToMinutes(eventEndTime);
   const openMinutes = timeToMinutes(openTime);
   const closeMinutes = timeToMinutes(closeTime);
 
-  if (timeMinutes < openMinutes || timeMinutes > closeMinutes) {
+  const isOvernight = endMinutes < startMinutes;
+
+  let isTimeValid = false;
+
+  if (isOvernight) {
+    // ═══ الحدث بيعبر منتصف الليل: النافذة من openTime → 23:59 + 00:00 → closeTime ═══
+    const inBeforeStart = timeMinutes >= openMinutes && timeMinutes <= 23 * 60 + 59;
+    const inAfterEnd = timeMinutes >= 0 && timeMinutes <= closeMinutes;
+    const inEventWindow = timeMinutes >= startMinutes || timeMinutes <= endMinutes;
+
+    isTimeValid = inBeforeStart || inAfterEnd || inEventWindow;
+  } else {
+    isTimeValid = timeMinutes >= openMinutes && timeMinutes <= closeMinutes;
+  }
+
+  if (!isTimeValid) {
+    const timeHintText = isOvernight
+      ? `⏰ من ${openTime} → ${closeTime} (اليوم التالي)`
+      : `⏰ من ${openTime} → ${closeTime}`;
+
     alert(
       `⚠️ الساعة خارج نطاق التسجيل المسموح\n\n` +
-      `🕐 الوقت المسموح: ${openTime} → ${closeTime}\n` +
+      `${timeHintText}\n` +
       `🕐 الوقت المختار: ${timeStr}`
     );
     return;
@@ -1544,7 +1602,6 @@ window.saveManualAttendance = async function() {
 
   for (const personId of manualSelectedPeople) {
     try {
-      // ⚡ 1. فحص التعارض
       const conflictCheck = await checkEventConflict(personId, eventId, dateISO, event);
 
       if (conflictCheck.hasConflict) {
@@ -1558,47 +1615,44 @@ window.saveManualAttendance = async function() {
         continue;
       }
 
-      // ⚡ 2. فحص التكرار (بـ 2 طرق للأمان)
-let isDup = false;
+      let isDup = false;
 
-try {
-  // ⚡ طريقة 1: بالـ OccurrenceDate
-  const dupQ = query(
-    collection(db, COLLECTIONS.ATTENDANCE),
-    where('PersonID', '==', personId),
-    where('EventID', '==', eventId),
-    where('OccurrenceDate', '==', dateISO)
-  );
-  const dupSnap = await getDocs(dupQ);
-  isDup = !dupSnap.empty;
+      try {
+        const dupQ = query(
+          collection(db, COLLECTIONS.ATTENDANCE),
+          where('PersonID', '==', personId),
+          where('EventID', '==', eventId),
+          where('OccurrenceDate', '==', dateISO)
+        );
+        const dupSnap = await getDocs(dupQ);
+        isDup = !dupSnap.empty;
 
-  // ⚡ طريقة 2 (Fallback): فحص بـ ScanTime لو الأولى فشلت
-  if (!isDup) {
-    const allQ = query(
-      collection(db, COLLECTIONS.ATTENDANCE),
-      where('PersonID', '==', personId),
-      where('EventID', '==', eventId)
-    );
-    const allSnap = await getDocs(allQ);
+        if (!isDup) {
+          const allQ = query(
+            collection(db, COLLECTIONS.ATTENDANCE),
+            where('PersonID', '==', personId),
+            where('EventID', '==', eventId)
+          );
+          const allSnap = await getDocs(allQ);
 
-    isDup = allSnap.docs.some(d => {
-      const data = d.data();
-      if (data.OccurrenceDate === dateISO) return true;
-      if (data.ScanTime) {
-        const scanDate = parseDate(data.ScanTime);
-        if (scanDate && formatDateISO(scanDate) === dateISO) return true;
+          isDup = allSnap.docs.some(d => {
+            const data = d.data();
+            if (data.OccurrenceDate === dateISO) return true;
+            if (data.ScanTime) {
+              const scanDate = parseDate(data.ScanTime);
+              if (scanDate && formatDateISO(scanDate) === dateISO) return true;
+            }
+            return false;
+          });
+        }
+      } catch (e) {
+        console.warn('⚠️ Duplicate check error:', e);
       }
-      return false;
-    });
-  }
-} catch (e) {
-  console.warn('⚠️ Duplicate check error:', e);
-}
 
-if (isDup) {
-  duplicateCount++;
-  continue;
-}
+      if (isDup) {
+        duplicateCount++;
+        continue;
+      }
 
       const person = attPeople[personId];
       const personName = person
@@ -1674,7 +1728,6 @@ if (isDup) {
 // ═══════════════════════════════════════════════════════
 
 window.deleteManualAttendance = async function(recordId) {
-  // ⚡ نستدعي الدالة العامة
   return window.deleteAttendanceRecord(recordId);
 };
 
