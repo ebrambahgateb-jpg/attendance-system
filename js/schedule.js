@@ -1,6 +1,7 @@
 // ═══════════════════════════════════════════════════════
 //   Schedule (الجدول) — عرض شهري + أسبوعي + إدارة الأنماط
 //   ⚡ محدّث: Sync Events from Active Template
+//   ⚡ محدّث: دعم الأحداث الممتدة لليوم التالي (EndDayOffset)
 //   ⚡ محدّث: Properties + Active Template Banner + Image Slider
 //   ⚡ محدّث: GPS Location Picker for Locations Modal
 // ═══════════════════════════════════════════════════════
@@ -92,6 +93,8 @@ const MONTHS_AR = [
   'يناير', 'فبراير', 'مارس', 'أبريل', 'مايو', 'يونيو',
   'يوليو', 'أغسطس', 'سبتمبر', 'أكتوبر', 'نوفمبر', 'ديسمبر'
 ];
+
+const DAY_NAMES_EN = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 
 // ═══════════════════════════════════════════════════════
 //   Load Schedule Page
@@ -425,9 +428,25 @@ function renderMonthCell(date, currentMonth) {
     const icon = eventType ? (eventType.Icon || '📅') : '📅';
     const isWeekly = String(e.Type || '').toLowerCase() === 'weekly';
 
+    // ═══ ⚡ علامات الامتداد ═══
+    const endDayOffset = Number(e.EndDayOffset) || 0;
+    let extendIcon = '';
+    let extendClass = '';
+
+    if (e._isContinuation && e._isEndDay) {
+      extendIcon = '⬅️';
+      extendClass = ' cont-end';
+    } else if (e._isContinuation) {
+      extendIcon = '⏳';
+      extendClass = ' cont-mid';
+    } else if (e._isStartDay && endDayOffset > 0) {
+      extendIcon = '🌙';
+      extendClass = ' cont-start';
+    }
+
     return `
-      <div class="sch-month-event" onclick="event.stopPropagation(); openEventAttendeesModal('${e.id}')">
-        <span class="sch-month-event-icon">${icon}${isWeekly ? '' : ' ⭐'}</span>
+      <div class="sch-month-event${extendClass}" onclick="event.stopPropagation(); openEventAttendeesModal('${e.id}')">
+        <span class="sch-month-event-icon">${icon}${isWeekly ? '' : ' ⭐'}${extendIcon}</span>
         <span class="sch-month-event-title">${escapeHtml(e.Title || '')}</span>
         <span class="sch-month-event-time">${e.Time || ''}</span>
       </div>
@@ -511,6 +530,17 @@ function renderWeekEventCard(event) {
   const locInfo = getEventLocationText(event);
   const isWeekly = String(event.Type || '').toLowerCase() === 'weekly';
 
+  // ═══ ⚡ علامة الامتداد ═══
+  const endDayOffset = Number(event.EndDayOffset) || 0;
+  let extendBadge = '';
+  if (event._isContinuation && event._isEndDay) {
+    extendBadge = '<span class="sch-extend-badge end">⬅️ ينتهي</span>';
+  } else if (event._isContinuation) {
+    extendBadge = `<span class="sch-extend-badge mid">⏳ مستمر (يوم ${event._dayOffset})</span>`;
+  } else if (event._isStartDay && endDayOffset > 0) {
+    extendBadge = `<span class="sch-extend-badge start">🌙 يمتد ${endDayOffset} يوم</span>`;
+  }
+
   const stats = getEventAttendeesStats(event);
   const isAdminView = ['Owner', 'Admin'].includes(schWorkspace);
   const scope = String(event.RegistrationScope || 'all').toLowerCase();
@@ -539,6 +569,7 @@ function renderWeekEventCard(event) {
         <span class="sch-week-event-icon">${icon}</span>
         <span class="sch-week-event-title">${escapeHtml(event.Title || '')}</span>
         ${!isWeekly ? '<span class="sch-week-event-once">⭐</span>' : ''}
+        ${extendBadge}
       </div>
       <div class="sch-week-event-info">
         <span>🕐 ${event.Time || '-'} - ${endTime}</span>
@@ -550,29 +581,101 @@ function renderWeekEventCard(event) {
 }
 
 // ═══════════════════════════════════════════════════════
-//   Get Events For Date
+//   Get Events For Date (⚡ محدّث: يدعم الامتداد)
 // ═══════════════════════════════════════════════════════
 
 function getEventsForDate(date) {
   const dateISO = formatDateISO(date);
-  const dayName = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'][date.getDay()];
+  const dayName = DAY_NAMES_EN[date.getDay()];
 
-  return schEvents.filter(e => {
+  const result = [];
+
+  for (const e of schEvents) {
     const status = String(e.Status || '').toLowerCase();
-    if (status !== 'active') return false;
+    if (status !== 'active') continue;
 
     const type = String(e.Type || 'once').toLowerCase();
+    const endDayOffset = Number(e.EndDayOffset) || 0;
 
+    // ═══ 1️⃣ أحداث أسبوعية ═══
     if (type === 'weekly') {
-      return e.DayOfWeek === dayName;
+      const startDayName = e.DayOfWeek;
+
+      // ═══ هل النهاردة يوم البداية؟ ═══
+      if (startDayName === dayName) {
+        result.push({
+          ...e,
+          _isStartDay: true,
+          _isEndDay: endDayOffset === 0,
+          _isContinuation: false,
+          _dayOffset: 0
+        });
+        continue;
+      }
+
+      // ═══ هل النهاردة في الأيام الممتدة؟ ═══
+      if (endDayOffset > 0) {
+        const startJsDay = DAYS_OF_WEEK.find(d => d.value === startDayName)?.jsDay;
+        if (startJsDay === undefined) continue;
+
+        const currentJsDay = date.getDay();
+        const diff = (currentJsDay - startJsDay + 7) % 7;
+
+        if (diff > 0 && diff <= endDayOffset) {
+          result.push({
+            ...e,
+            _isStartDay: false,
+            _isEndDay: diff === endDayOffset,
+            _isContinuation: true,
+            _dayOffset: diff
+          });
+        }
+      }
+      continue;
     }
 
+    // ═══ 2️⃣ أحداث فردية (once) ═══
     if (type === 'once') {
-      return e.Date === dateISO;
-    }
+      if (!e.Date) continue;
 
-    return false;
+      const startDate = new Date(e.Date + 'T00:00:00');
+      if (isNaN(startDate.getTime())) continue;
+
+      const currentDate = new Date(dateISO + 'T00:00:00');
+      if (isNaN(currentDate.getTime())) continue;
+
+      const diffMs = currentDate - startDate;
+      const diffDays = Math.round(diffMs / (1000 * 60 * 60 * 24));
+
+      if (diffDays === 0) {
+        result.push({
+          ...e,
+          _isStartDay: true,
+          _isEndDay: endDayOffset === 0,
+          _isContinuation: false,
+          _dayOffset: 0
+        });
+      } else if (diffDays > 0 && diffDays <= endDayOffset) {
+        result.push({
+          ...e,
+          _isStartDay: false,
+          _isEndDay: diffDays === endDayOffset,
+          _isContinuation: true,
+          _dayOffset: diffDays
+        });
+      }
+    }
+  }
+
+  // ═══ ترتيب: البداية الأول، بعدين المستمرة ═══
+  result.sort((a, b) => {
+    if (a._isContinuation !== b._isContinuation) {
+      return a._isContinuation ? 1 : -1;
+    }
+    return String(a.Time || '').localeCompare(String(b.Time || ''));
   });
+
+  return result;
 }
 
 // ═══════════════════════════════════════════════════════
@@ -650,6 +753,17 @@ window.openDayEventsModal = function(dateISO) {
       const isWeekly = String(e.Type || '').toLowerCase() === 'weekly';
       const stats = getEventAttendeesStats(e);
 
+      // ═══ ⚡ علامة الامتداد ═══
+      const endDayOffset = Number(e.EndDayOffset) || 0;
+      let extendBadge = '';
+      if (e._isContinuation && e._isEndDay) {
+        extendBadge = '<span class="sch-extend-badge end">⬅️ ينتهي</span>';
+      } else if (e._isContinuation) {
+        extendBadge = `<span class="sch-extend-badge mid">⏳ مستمر (يوم ${e._dayOffset})</span>`;
+      } else if (e._isStartDay && endDayOffset > 0) {
+        extendBadge = `<span class="sch-extend-badge start">🌙 يمتد ${endDayOffset} يوم</span>`;
+      }
+
       const scope = String(e.RegistrationScope || 'all').toLowerCase();
       let scopeBadge = '';
       if (scope === 'optional') {
@@ -684,6 +798,7 @@ window.openDayEventsModal = function(dateISO) {
             <span class="sch-day-event-icon">${icon}</span>
             <span class="sch-day-event-title">${escapeHtml(e.Title || '')}</span>
             ${scopeBadge}
+            ${extendBadge}
             ${isWeekly ? '<span class="sch-week-event-weekly">🔄</span>' : '<span class="sch-week-event-once">⭐</span>'}
           </div>
           ${typeName ? `<div class="sch-day-event-line">📋 ${escapeHtml(typeName)}</div>` : ''}
@@ -747,13 +862,22 @@ window.openEventAttendeesModal = function(eventId) {
   const locInfo = getEventLocationText(event);
 
   const type = String(event.Type || 'once').toLowerCase();
+  const endDayOffset = Number(event.EndDayOffset) || 0;
   let dateLine = '';
   if (type === 'weekly') {
     const dayLabel = DAYS_OF_WEEK.find(d => d.value === event.DayOfWeek)?.label || '';
     dateLine = `كل ${dayLabel}`;
+    if (endDayOffset > 0) {
+      dateLine += ` (يمتد ${endDayOffset} يوم)`;
+    }
   } else if (event.Date) {
     const d = new Date(event.Date + 'T00:00:00');
     dateLine = `${d.getDate()} ${MONTHS_AR[d.getMonth()]} ${d.getFullYear()}`;
+    if (endDayOffset > 0) {
+      const endDate = new Date(d);
+      endDate.setDate(d.getDate() + endDayOffset);
+      dateLine += ` → ${endDate.getDate()} ${MONTHS_AR[endDate.getMonth()]}`;
+    }
   }
 
   let scopeBadge = '';
@@ -1195,7 +1319,6 @@ function normalizeSchedule(schedule) {
 
 // ═══════════════════════════════════════════════════════
 //   ⚡ Sync Events from Active Template
-//   بيمسح أحداث النمط القديم + يولّد أحداث النمط الجديد
 // ═══════════════════════════════════════════════════════
 
 async function syncEventsFromActiveTemplate(templateId) {
@@ -1234,12 +1357,15 @@ async function syncEventsFromActiveTemplate(templateId) {
     for (const ev of dayEvents) {
       if (!ev.Title || !ev.Time) continue;
 
+      const endDayOffset = Number(ev.EndDayOffset) || 0;
+
       const eventData = {
         Title: ev.Title,
         Type: 'weekly',
         DayOfWeek: day.value,
         Time: ev.Time,
         EndTime: ev.EndTime || getEventEndTime(ev),
+        EndDayOffset: endDayOffset,
         EventTypeID: ev.EventTypeID || '',
         RegistrationScope: ev.RegistrationScope || 'all',
         RegistrationPersonIDs: ev.RegistrationPersonIDs || [],
@@ -1360,6 +1486,7 @@ function renderTemplateCard(template, isOwner, isViewer) {
                   <div class="sch-tpl-event-item">
                     <div class="sch-tpl-event-header">
                       <strong>${escapeHtml(e.Title || '')}</strong>
+                      ${Number(e.EndDayOffset) > 0 ? `<span class="sch-extend-badge start">🌙 +${e.EndDayOffset}</span>` : ''}
                     </div>
                     <div class="sch-tpl-event-info">
                       <span>🕐 ${e.Time || '-'} - ${e.EndTime || '-'}</span>
@@ -2369,6 +2496,7 @@ function renderTemplateEventEditor(dayValue, idx, event) {
   `).join('');
 
   const scope = String(event.RegistrationScope || 'all').toLowerCase();
+  const endDayOffset = Number(event.EndDayOffset) || 0;
 
   return `
     <div class="tpl-event-editor" data-day="${dayValue}" data-idx="${idx}">
@@ -2390,6 +2518,25 @@ function renderTemplateEventEditor(dayValue, idx, event) {
           <label>إلى *</label>
           <input type="time" value="${event.EndTime || '10:00'}"
                  onchange="updateTemplateEvent('${dayValue}', ${idx}, 'EndTime', this.value)" />
+        </div>
+      </div>
+
+      <!-- ═══ ⚡ جديد: يمتد لليوم التالي ═══ -->
+      <div class="tpl-event-row tpl-event-row-2">
+        <div class="tpl-event-field">
+          <label>يمتد لـ (أيام إضافية)</label>
+          <select onchange="updateTemplateEvent('${dayValue}', ${idx}, 'EndDayOffset', Number(this.value))">
+            <option value="0" ${endDayOffset === 0 ? 'selected' : ''}>نفس اليوم</option>
+            <option value="1" ${endDayOffset === 1 ? 'selected' : ''}>🌙 لليوم التالي (+1)</option>
+            <option value="2" ${endDayOffset === 2 ? 'selected' : ''}>🌙🌙 ليومين (+2)</option>
+            <option value="3" ${endDayOffset === 3 ? 'selected' : ''}>🌙🌙🌙 لـ3 أيام (+3)</option>
+          </select>
+        </div>
+        <div class="tpl-event-field">
+          <label>&nbsp;</label>
+          <div style="font-size:12px;color:#64748b;padding:8px 0;">
+            ${endDayOffset > 0 ? `🌙 ينتهي بعد ${endDayOffset} يوم` : '✅ نفس اليوم'}
+          </div>
         </div>
       </div>
 
@@ -2422,6 +2569,7 @@ window.addTemplateDayEvent = function(dayValue) {
     Title: '',
     Time: '08:00',
     EndTime: '10:00',
+    EndDayOffset: 0,
     EventTypeID: schEventTypes[0]?.id || '',
     RegistrationScope: 'all',
     LocationMode: 'any',
@@ -2513,7 +2661,6 @@ window.saveTemplate = async function() {
         });
       }
 
-      // ═══ ⚡ لو النمط المعدّل هو النشط → أعد الـSync ═══
       if (schSettings.ActiveMassTemplateID === currentTemplateId) {
         console.log('🔄 Active template edited — re-syncing events...');
         const result = await syncEventsFromActiveTemplate(currentTemplateId);
@@ -2563,7 +2710,6 @@ window.deleteTemplate = async function(templateId) {
   if (!confirm(confirmMsg)) return;
 
   try {
-    // ═══ لو النمط النشط → امسح أحداثه + شيل ActiveMassTemplateID ═══
     if (isActive) {
       const generatedIds = t.GeneratedEventIDs || [];
 
@@ -2582,7 +2728,6 @@ window.deleteTemplate = async function(templateId) {
       schSettings.ActiveMassTemplateID = null;
     }
 
-    // ═══ Log ═══
     if (typeof window.logAction === 'function') {
       await window.logAction({
         action: 'template_deleted',
@@ -2642,17 +2787,14 @@ window.setActiveTemplate = async function(templateId) {
   const oldTemplateId = schSettings.ActiveMassTemplateID;
 
   try {
-    // ═══ 1️⃣ ولّد أحداث النمط الجديد (وانمسح القديم) ═══
     const result = await syncEventsFromActiveTemplate(templateId);
 
-    // ═══ 2️⃣ حدّث ActiveMassTemplateID ═══
     await updateDoc(doc(db, COLLECTIONS.SETTINGS, SETTINGS_DOC), {
       ActiveMassTemplateID: templateId,
       ActiveTemplateUpdatedAt: new Date().toISOString()
     });
     schSettings.ActiveMassTemplateID = templateId;
 
-    // ═══ 3️⃣ Log ═══
     if (typeof window.logAction === 'function') {
       await window.logAction({
         action: 'template_set_active',
@@ -2670,7 +2812,6 @@ window.setActiveTemplate = async function(templateId) {
       `🗑️ الأحداث المحذوفة: ${result.deleted}`
     );
 
-    // ═══ 4️⃣ أعد تحميل الصفحة عشان الجدول يعرض الأحداث الجديدة ═══
     await loadSchedulePage(document.getElementById('contentArea'));
 
   } catch (err) {
@@ -2708,7 +2849,6 @@ window.openLocationModal = function(locId) {
           <input type="text" id="locName" value="${loc ? escapeHtml(loc.Name || '') : ''}" placeholder="مثال: كنيسة مارمرقس" />
         </div>
 
-        <!-- ═══ ⚡ زر استخدام الموقع الحالي ═══ -->
         <button type="button" class="btn-location-current" id="getCurrentLocationBtn">
           <span id="getCurrentLocationIcon">📍</span>
           <span id="getCurrentLocationText">استخدم موقعي الحالي</span>
