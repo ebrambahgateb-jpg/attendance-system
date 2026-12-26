@@ -1,6 +1,7 @@
 // ═══════════════════════════════════════════════════════
 //   Settings (Firestore)
 //   ⚡ محدّث: اسم ملف PWA Icon مختلف + زيادة PWAIconVersion
+//   ⚡ محدّث: إضافة إعدادات الموقع (LocationEnabled + StrictLocationMode)
 // ═══════════════════════════════════════════════════════
 
 import {
@@ -260,6 +261,28 @@ function renderSettingsPage(area) {
             <label for="set_ShowPersonPhoto">إظهار صورة الشخص بعد المسح</label>
           </div>
         </div>
+
+        <!-- ═══ ⚡ إعدادات الموقع (Location) ═══ -->
+        <div class="settings-group">
+          <h3>📍 إعدادات الموقع</h3>
+
+          <div class="form-row checkbox-row">
+            <input type="checkbox" id="set_LocationEnabled" />
+            <label for="set_LocationEnabled">تفعيل التحقق من الموقع (GPS)</label>
+          </div>
+          <p class="hint">
+            لو مفعّل: لازم المستخدم يسمح بالموقع + الـ GPS شغال + يكون داخل النطاق المسموح.
+          </p>
+
+          <div class="form-row checkbox-row">
+            <input type="checkbox" id="set_StrictLocationMode" />
+            <label for="set_StrictLocationMode">🔒 الوضع الصارم (منع الدقة الضعيفة)</label>
+          </div>
+          <p class="hint">
+            لو مفعّل: لازم دقة GPS ≤ 20م + النطاق ثابت (مفيش توسيع).<br>
+            <strong>مناسب للأماكن الحساسة</strong> — لكن التليفونات القديمة ممكن متقدرش تسجل.
+          </p>
+        </div>
       </div>
 
       <!-- الأشخاص -->
@@ -384,15 +407,22 @@ function fillSettingsForm() {
   const pwaIconInput = document.getElementById('set_PWAIconUrl');
   if (pwaIconInput) pwaIconInput.value = settingsData.PWAIconUrl || '';
 
+  // ═══ ⚡ Bool Keys (مع إضافة LocationEnabled + StrictLocationMode) ═══
   const boolKeys = ['PreventDuplicateAttendance','SuccessSound','ErrorSound',
                     'ShowPersonPhoto','AllowDelete','DisableInsteadOfDelete',
-                    'CompressPhotos'];
+                    'CompressPhotos',
+                    'LocationEnabled','StrictLocationMode'];
 
   boolKeys.forEach(key => {
     const el = document.getElementById('set_' + key);
     if (el) {
-      el.checked = (settingsData[key] === true ||
-                    String(settingsData[key]).toLowerCase() === 'true');
+      // ⚡ LocationEnabled افتراضي = true لو مش موجود
+      if (key === 'LocationEnabled' && settingsData[key] === undefined) {
+        el.checked = true;
+      } else {
+        el.checked = (settingsData[key] === true ||
+                      String(settingsData[key]).toLowerCase() === 'true');
+      }
     }
   });
 
@@ -1064,6 +1094,7 @@ window.openGoogleForm = function() {
 // ═══════════════════════════════════════════════════════
 //   Save All Settings
 //   ⚡ محدّث: زيادة PWAIconVersion عند تغيير أيقونة PWA
+//   ⚡ محدّث: حفظ LocationEnabled + StrictLocationMode
 // ═══════════════════════════════════════════════════════
 
 window.saveAllSettings = async function(event) {
@@ -1072,9 +1103,11 @@ window.saveAllSettings = async function(event) {
                     'OpenBeforeMinutes','CloseAfterMinutes','ResultDisplayDuration',
                     'RequiredFields','MaxPhotoSize'];
 
+  // ═══ ⚡ Bool Keys (مع إضافة LocationEnabled + StrictLocationMode) ═══
   const boolKeys = ['PreventDuplicateAttendance','SuccessSound','ErrorSound',
                     'ShowPersonPhoto','AllowDelete','DisableInsteadOfDelete',
-                    'CompressPhotos'];
+                    'CompressPhotos',
+                    'LocationEnabled','StrictLocationMode'];
 
   const payload = {};
 
