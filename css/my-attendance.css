@@ -1,6 +1,17 @@
 /* ═══════════════════════════════════════════
    My Attendance Page Styles
+   ⚡ محدّث: Location Gate (Full-Screen Overlay)
+   ⚡ محدّث: Smart GPS Status (Warning State)
+   ⚡ محدّث: Anti-Spoofing + Audit UI
    ═══════════════════════════════════════════ */
+
+/* ═══ Fallbacks (في حالة عدم وجود بعض المتغيرات) ═══ */
+:root {
+  --ma-danger: var(--danger, #dc2626);
+  --ma-warning: var(--warning, #f59e0b);
+  --ma-success: var(--success, #16a34a);
+  --ma-info: var(--primary, #2563eb);
+}
 
 .ma-container {
   max-width: 600px;
@@ -88,17 +99,17 @@
 }
 
 .ma-info-row .status-open {
-  color: #16a34a;
+  color: var(--ma-success);
   font-weight: var(--font-bold);
 }
 
 .ma-info-row .status-closed {
-  color: var(--danger);
+  color: var(--ma-danger);
   font-weight: var(--font-bold);
 }
 
 .ma-info-row .status-pending {
-  color: var(--warning);
+  color: var(--ma-warning);
   font-weight: var(--font-bold);
 }
 
@@ -135,11 +146,11 @@
 }
 
 .ma-action-btn.success {
-  background: #16a34a;
+  background: var(--ma-success);
 }
 
 .ma-action-btn.danger {
-  background: var(--danger);
+  background: var(--ma-danger);
 }
 
 /* ═══ Scanner View ═══ */
@@ -160,7 +171,7 @@
   justify-content: space-between;
   color: #fff;
   z-index: 10;
-  padding-top: calc(var(--space-3) + var(--safe-top));
+  padding-top: calc(var(--space-3) + var(--safe-top, 0px));
 }
 
 .ma-scanner-header h2 {
@@ -173,8 +184,8 @@
   background: rgba(255, 255, 255, 0.15);
   color: #fff;
   border: none;
-  width: var(--touch-min);
-  height: var(--touch-min);
+  width: var(--touch-min, 44px);
+  height: var(--touch-min, 44px);
   border-radius: var(--radius-full);
   font-size: var(--font-xl);
   cursor: pointer;
@@ -217,7 +228,9 @@
   z-index: 10;
 }
 
-/* ═══ Location Status ═══ */
+/* ═══════════════════════════════════════════
+   Location Status
+   ═══════════════════════════════════════════ */
 .ma-location-status {
   display: flex;
   align-items: center;
@@ -228,27 +241,58 @@
   font-size: var(--font-sm);
   margin-top: var(--space-3);
   color: var(--text-muted);
+  flex-wrap: wrap;
+  line-height: 1.6;
 }
 
 .ma-location-status .dot {
   width: 10px;
   height: 10px;
   border-radius: var(--radius-full);
-  background: var(--text-disabled);
+  background: var(--text-disabled, #94a3b8);
   flex-shrink: 0;
 }
 
+.ma-location-status.checking {
+  background: rgba(245, 158, 11, 0.08);
+  border: 1px solid rgba(245, 158, 11, 0.3);
+}
+
 .ma-location-status.checking .dot {
-  background: var(--warning);
+  background: var(--ma-warning);
   animation: maPulse 1.5s infinite;
 }
 
+.ma-location-status.valid {
+  background: rgba(22, 163, 74, 0.08);
+  border: 1px solid rgba(22, 163, 74, 0.3);
+  color: #166534;
+}
+
 .ma-location-status.valid .dot {
-  background: #16a34a;
+  background: var(--ma-success);
+}
+
+.ma-location-status.invalid {
+  background: rgba(220, 38, 38, 0.08);
+  border: 1px solid rgba(220, 38, 38, 0.3);
+  color: #991b1b;
 }
 
 .ma-location-status.invalid .dot {
-  background: var(--danger);
+  background: var(--ma-danger);
+}
+
+/* ═══ ⚡ Warning State (GPS متوسط/ضعيف) ═══ */
+.ma-location-status.warning {
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.4);
+  color: #92400e;
+}
+
+.ma-location-status.warning .dot {
+  background: var(--ma-warning);
+  animation: maPulse 1.5s infinite;
 }
 
 @keyframes maPulse {
@@ -256,22 +300,181 @@
   50% { opacity: 0.4; }
 }
 
-/* ═══ Result Popup ═══ */
+/* ═══════════════════════════════════════════
+   Location Gate — Full-Screen Overlay
+   ═══════════════════════════════════════════ */
+
+#maLocationGateOverlay {
+  position: fixed;
+  inset: 0;
+  z-index: 9999999;
+  background: rgba(15, 23, 42, 0.95);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  display: none;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-5, 20px);
+  direction: rtl;
+  font-family: 'Segoe UI', Tahoma, sans-serif;
+  overflow-y: auto;
+  animation: maGateOverlayFadeIn 0.3s ease;
+}
+
+@keyframes maGateOverlayFadeIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+.ma-location-gate-fullscreen {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 100%;
+  width: 100%;
+  padding: var(--space-5, 20px);
+}
+
+#maLocationGateOverlay .ma-location-gate-card {
+  background: var(--card-bg, #ffffff);
+  border-radius: var(--radius-xl, 20px);
+  padding: 40px 30px;
+  text-align: center;
+  max-width: 500px;
+  width: 100%;
+  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.4);
+  border: 1px solid var(--border, #e2e8f0);
+  animation: maGateSlideIn 0.3s ease;
+}
+
+@keyframes maGateSlideIn {
+  from {
+    opacity: 0;
+    transform: translateY(20px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+#maLocationGateOverlay .ma-location-gate-icon {
+  font-size: 80px;
+  margin-bottom: var(--space-4, 20px);
+  line-height: 1;
+  animation: maGateBounce 1.5s infinite;
+}
+
+@keyframes maGateBounce {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-10px); }
+}
+
+#maLocationGateOverlay .ma-location-gate-card h2 {
+  font-size: var(--font-2xl, 22px);
+  font-weight: var(--font-bold, 800);
+  margin: 0 0 var(--space-3, 12px) 0;
+  color: var(--text, #0f172a);
+}
+
+#maLocationGateOverlay .ma-location-gate-card p {
+  font-size: var(--font-md, 15px);
+  color: var(--text-muted, #64748b);
+  line-height: var(--line-normal, 1.6);
+  margin: 0 0 var(--space-5, 24px) 0;
+}
+
+#maLocationGateOverlay .ma-location-gate-actions {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3, 12px);
+  margin-bottom: var(--space-5, 24px);
+}
+
+#maLocationGateOverlay .ma-gate-btn {
+  padding: var(--space-4, 16px) var(--space-5, 24px);
+  border-radius: var(--radius-md, 12px);
+  border: none;
+  font-size: var(--font-md, 16px);
+  font-weight: var(--font-bold, 700);
+  cursor: pointer;
+  transition: all 0.2s ease;
+  font-family: inherit;
+  width: 100%;
+  min-height: var(--touch-min, 48px);
+}
+
+#maLocationGateOverlay .ma-gate-btn.primary {
+  background: linear-gradient(135deg, var(--primary, #2563eb) 0%, var(--primary-hover, #1d4ed8) 100%);
+  color: var(--text-on-primary, #fff);
+  box-shadow: 0 4px 12px rgba(37, 99, 235, 0.3);
+}
+
+#maLocationGateOverlay .ma-gate-btn.primary:hover {
+  background: linear-gradient(135deg, var(--primary-hover, #1d4ed8) 0%, #1e40af 100%);
+  transform: translateY(-2px);
+  box-shadow: 0 6px 20px rgba(37, 99, 235, 0.4);
+}
+
+#maLocationGateOverlay .ma-gate-btn.primary:active {
+  transform: translateY(0);
+}
+
+#maLocationGateOverlay .ma-gate-btn.primary:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+#maLocationGateOverlay .ma-gate-user {
+  font-size: var(--font-sm, 13px);
+  color: var(--text-muted, #94a3b8);
+  margin-top: var(--space-4, 16px);
+  padding-top: var(--space-4, 16px);
+  border-top: 1px solid rgba(148, 163, 184, 0.2);
+}
+
+#maLocationGateOverlay .ma-location-gate-spinner {
+  width: 44px;
+  height: 44px;
+  border: 4px solid rgba(37, 99, 235, 0.25);
+  border-top-color: var(--primary, #2563eb);
+  border-radius: 50%;
+  animation: maGateSpinner 0.8s linear infinite;
+  margin: var(--space-4, 20px) auto 0;
+}
+
+@keyframes maGateSpinner {
+  to { transform: rotate(360deg); }
+}
+
+/* ═══ ⚡ Disable Interaction During Gate ═══ */
+body.ma-gate-active {
+  overflow: hidden !important;
+}
+
+body.ma-gate-active > *:not(#maLocationGateOverlay) {
+  pointer-events: none !important;
+  user-select: none !important;
+}
+
+/* ═══════════════════════════════════════════
+   Result Popup
+   ═══════════════════════════════════════════ */
 .ma-result-overlay {
   position: fixed;
   inset: 0;
   background: rgba(0, 0, 0, 0.7);
-  z-index: var(--z-modal);
+  z-index: var(--z-modal, 1000);
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: var(--space-5);
+  padding: var(--space-5, 20px);
 }
 
 .ma-result-card {
-  background: var(--card-bg);
-  border-radius: var(--radius-xl);
-  padding: var(--space-8) var(--space-6);
+  background: var(--card-bg, #fff);
+  border-radius: var(--radius-xl, 20px);
+  padding: var(--space-8, 32px) var(--space-6, 24px);
   max-width: 420px;
   width: 100%;
   text-align: center;
@@ -291,88 +494,137 @@
 
 .ma-result-icon {
   font-size: 72px;
-  margin-bottom: var(--space-4);
+  margin-bottom: var(--space-4, 16px);
   line-height: 1;
 }
 
 .ma-result-title {
-  font-size: var(--font-2xl);
-  font-weight: var(--font-bold);
-  margin-bottom: var(--space-3);
+  font-size: var(--font-2xl, 22px);
+  font-weight: var(--font-bold, 700);
+  margin-bottom: var(--space-3, 12px);
 }
 
 .ma-result-title.success {
-  color: #16a34a;
+  color: var(--ma-success, #16a34a);
 }
 
 .ma-result-title.error {
-  color: var(--danger);
+  color: var(--ma-danger, #dc2626);
+}
+
+.ma-result-title.warning {
+  color: var(--ma-warning, #f59e0b);
 }
 
 .ma-result-message {
-  font-size: var(--font-md);
-  color: var(--text-muted);
-  margin-bottom: var(--space-5);
-  line-height: var(--line-normal);
+  font-size: var(--font-md, 15px);
+  color: var(--text-muted, #64748b);
+  margin-bottom: var(--space-5, 20px);
+  line-height: var(--line-normal, 1.6);
+  white-space: pre-line;
 }
 
 .ma-result-btn {
-  padding: var(--space-3) var(--space-8);
+  padding: var(--space-3, 12px) var(--space-8, 32px);
   border: none;
-  border-radius: var(--radius-md);
-  background: var(--primary);
-  color: var(--text-on-primary);
-  font-size: var(--font-md);
-  font-weight: var(--font-bold);
+  border-radius: var(--radius-md, 12px);
+  background: var(--primary, #2563eb);
+  color: var(--text-on-primary, #fff);
+  font-size: var(--font-md, 15px);
+  font-weight: var(--font-bold, 700);
   font-family: inherit;
   cursor: pointer;
-  transition: all var(--transition-base);
-  min-height: var(--touch-min);
+  transition: all var(--transition-base, 0.2s ease);
+  min-height: var(--touch-min, 48px);
 }
 
 .ma-result-btn:hover {
-  background: var(--primary-hover);
+  background: var(--primary-hover, #1d4ed8);
 }
 
 /* ═══ Empty State ═══ */
 .ma-empty {
   text-align: center;
-  padding: var(--space-12) var(--space-5);
-  color: var(--text-muted);
+  padding: var(--space-12, 48px) var(--space-5, 20px);
+  color: var(--text-muted, #64748b);
 }
 
 .ma-empty-icon {
   font-size: 60px;
-  margin-bottom: var(--space-4);
+  margin-bottom: var(--space-4, 16px);
+  line-height: 1;
 }
 
 .ma-empty h2 {
-  color: var(--text);
-  font-size: var(--font-xl);
-  margin-bottom: var(--space-2);
+  color: var(--text, #0f172a);
+  font-size: var(--font-xl, 20px);
+  margin-bottom: var(--space-2, 8px);
 }
 
 .ma-empty p {
-  font-size: var(--font-base);
+  font-size: var(--font-base, 14px);
 }
 
-/* ═══ Responsive — Mobile (≤ 768px) ═══ */
+/* ═══════════════════════════════════════════
+   Responsive — Mobile (≤ 768px)
+   ═══════════════════════════════════════════ */
 @media (max-width: 768px) {
   .ma-container {
-    padding: var(--space-3);
+    padding: var(--space-3, 12px);
   }
 
   .ma-step {
-    padding: var(--space-4);
-    border-radius: var(--radius-md);
+    padding: var(--space-4, 16px);
+    border-radius: var(--radius-md, 12px);
   }
 
   .ma-step-title {
-    font-size: var(--font-md);
+    font-size: var(--font-md, 15px);
   }
 
   .ma-action-btn {
-    padding: var(--space-3);
-    font-size: var(--font-md);
+    padding: var(--space-3, 12px);
+    font-size: var(--font-md, 15px);
+  }
+
+  /* ═══ Location Gate Responsive ═══ */
+  #maLocationGateOverlay {
+    padding: var(--space-3, 12px);
+  }
+
+  #maLocationGateOverlay .ma-location-gate-card {
+    padding: var(--space-6, 24px) var(--space-4, 16px);
+    border-radius: var(--radius-lg, 16px);
+  }
+
+  #maLocationGateOverlay .ma-location-gate-icon {
+    font-size: 64px;
+    margin-bottom: var(--space-3, 12px);
+  }
+
+  #maLocationGateOverlay .ma-location-gate-card h2 {
+    font-size: var(--font-xl, 20px);
+  }
+
+  #maLocationGateOverlay .ma-location-gate-card p {
+    font-size: var(--font-base, 14px);
+  }
+
+  #maLocationGateOverlay .ma-gate-btn {
+    font-size: var(--font-base, 15px);
+    padding: var(--space-3, 14px) var(--space-4, 20px);
+  }
+}
+
+/* ═══════════════════════════════════════════
+   Small Mobile (≤ 380px)
+   ═══════════════════════════════════════════ */
+@media (max-width: 380px) {
+  #maLocationGateOverlay .ma-location-gate-icon {
+    font-size: 56px;
+  }
+
+  #maLocationGateOverlay .ma-location-gate-card h2 {
+    font-size: var(--font-lg, 18px);
   }
 }
