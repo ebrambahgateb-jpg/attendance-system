@@ -1,7 +1,9 @@
 // ═══════════════════════════════════════════════════════
 //   My Attendance (سجل حضورك بنفسك) — Events
-//   ⚡ محدّث: GPS محسّن + watchPosition + Tolerance
-//   ⚡ محدّث: دعم الأحداث العابرة لمنتصف الليل (Overnight Events)
+//   ⚡ GPS ذكي + Location Gate إجباري + Smart Radius
+//   ⚡ Anti-Spoofing + Audit Flags + Strict Mode
+//   ⚡ دعم الأحداث العابرة لمنتصف الليل
+//   ⚡ دعم Android + iOS
 // ═══════════════════════════════════════════════════════
 
 import {
@@ -38,13 +40,42 @@ let maAvailableLocations = [];
 let maAvailableEventTypes = [];
 let maLocationWatchId = null;
 
+// ═══ ⚡ Location Gate State ═══
+let maLocationPermissionStatus = 'unknown';
+let maGpsAvailable = false;
+let maLocationGateBlocked = false;
+let maGateAttemptCount = 0;
+let maGlobalListenersAttached = false;
+
+// ═══ ⚡ Spoofing Cache ═══
+let maIpLocationCache = null;
+
 // ═══ Constants ═══
 const MA_SCAN_COOLDOWN = 2000;
-const MA_MAX_ACCURACY = 50;
-const MA_GOOD_ACCURACY = 25;
+
+// ═══ ⚡ GPS Accuracy Levels ═══
+const MA_GOOD_ACCURACY = 20;        // ممتاز (نطاق مثالي)
+const MA_FAIR_ACCURACY = 50;        // كويس (+10م)
+const MA_MEDIUM_ACCURACY = 100;     // متوسط (+20م)
+const MA_WEAK_ACCURACY = 200;       // ضعيف (+30م — أقصى توسيع)
+const MA_REJECT_ACCURACY = 200;     // فوق كده → مرفوض نهائياً
+
+// ═══ ⚡ Distance Limits ═══
+const MA_MAX_ALLOWED_DISTANCE = 80;      // أقصى مسافة مطلقة (متر) حتى مع دقة ضعيفة
+const MA_MAX_RADIUS_EXPANSION = 30;      // أقصى توسيع للنطاق (متر)
+
 const MA_STRICT_RADIUS = false;
 const MA_LOCATION_TIMEOUT = 20000;
 const MA_MIN_ATTEMPTS = 3;
+const MA_GATE_TIMEOUT = 12000;
+
+// ═══ ⚡ Platform Detection ═══
+function detectPlatform() {
+  const ua = navigator.userAgent.toLowerCase();
+  if (/iphone|ipad|ipod/.test(ua)) return 'ios';
+  if (/android/.test(ua)) return 'android';
+  return 'desktop';
+}
 
 // ═══════════════════════════════════════════════════════
 //   Load Page
@@ -122,15 +153,16 @@ async function loadMyAttendancePage(area) {
 }
 
 // ═══════════════════════════════════════════════════════
-//   Render Page
+//   Render Page (with Location Gate)
 // ═══════════════════════════════════════════════════════
 
-function renderMyAttendancePage(area) {
+async function renderMyAttendancePage(area) {
   const container = document.createElement('div');
   container.className = 'ma-container';
   area.innerHTML = '';
   area.appendChild(container);
 
+  // ═══ 1️⃣ فحص الملف الشخصي ═══
   if (!maPerson) {
     container.innerHTML = `
       <div class="ma-empty">
@@ -155,6 +187,466 @@ function renderMyAttendancePage(area) {
     return;
   }
 
+  // ═══ 2️⃣ ⚡ فحص بوابة الموقع ═══
+  const gateResult = await checkLocationGate();
+
+  if (gateResult.blocked) {
+    renderLocationGate(container, gateResult);
+    return;
+  }
+
+  // ═══ ✅ الموقع شغال — اعرض الصفحة ═══
+  renderMyAttendanceContent(container);
+}
+
+// ═══════════════════════════════════════════════════════
+//   ⚡ Location Permission & GPS Gate
+// ═══════════════════════════════════════════════════════
+
+async function checkLocationPermissionStatus() {
+  try {
+    if (!navigator.permissions || !navigator.permissions.query) {
+      return 'unknown';
+    }
+    const result = await navigator.permissions.query({ name: 'geolocation' });
+    maLocationPermissionStatus = result.state;
+    return result.state;
+  } catch (e) {
+    console.warn('permissions.query error:', e);
+    return 'unknown';
+  }
+}
+
+function testGpsAvailable() {
+  return new Promise((resolve) => {
+    if (!navigator.geolocation) {
+      resolve({ ok: false, reason: 'no_geolocation' });
+      return;
+    }
+
+    let resolved = false;
+    const timeout = setTimeout(() => {
+      if (!resolved) {
+        resolved = true;
+        resolve({ ok: false, reason: 'timeout' });
+      }
+    }, MA_GATE_TIMEOUT);
+
+    const platform = detectPlatform();
+
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        if (resolved) return;
+        resolved = true;
+        clearTimeout(timeout);
+        maGpsAvailable = true;
+        resolve({ ok: true, position: pos });
+      },
+      (err) => {
+        if (resolved) return;
+        resolved = true;
+        clearTimeout(timeout);
+
+        let reason = 'unknown';
+        if (err.code === 1) reason = 'permission_denied';
+        else if (err.code === 2) reason = 'position_unavailable';
+        else if (err.code === 3) reason = 'timeout';
+
+        resolve({ ok: false, reason, err, platform });
+      },
+      {
+        enableHighAccuracy: true,
+        timeout: MA_GATE_TIMEOUT,
+        maximumAge: 0
+      }
+    );
+  });
+}
+
+async function checkLocationGate() {
+  maGateAttemptCount++;
+
+  const permissionStatus = await checkLocationPermissionStatus();
+
+  if (permissionStatus === 'denied') {
+    maLocationGateBlocked = true;
+    return {
+      blocked: true,
+      reason: 'permission_denied',
+      message: 'تم رفض صلاحية الموقع. لازم تسمح بالموقع عشان تكمل.'
+    };
+  }
+
+  const gpsTest = await testGpsAvailable();
+
+  if (gpsTest.ok) {
+    const accuracy = gpsTest.position.coords.accuracy;
+
+    // ═══ ⚡ نقبل أي دقة ≤ 200م ═══
+    if (accuracy <= MA_REJECT_ACCURACY) {
+      maLocationGateBlocked = false;
+      maUserLocation = {
+        lat: gpsTest.position.coords.latitude,
+        lng: gpsTest.position.coords.longitude,
+        accuracy: gpsTest.position.coords.accuracy
+      };
+
+      console.log(`✅ Gate passed with accuracy=${Math.round(accuracy)}m (${getAccuracyLevelLabel(accuracy)})`);
+      return { blocked: false, position: gpsTest.position, accuracy };
+    }
+
+    // ═══ ⚡ دقة سيئة جداً (> 200م) ═══
+    maLocationGateBlocked = true;
+    return {
+      blocked: true,
+      reason: 'very_low_accuracy',
+      message: `دقة GPS ضعيفة جداً (${Math.round(accuracy)}م). اقترب من مكان مفتوح وحاول تاني.`,
+      accuracy
+    };
+  }
+
+  maLocationGateBlocked = true;
+
+  if (gpsTest.reason === 'permission_denied') {
+    return {
+      blocked: true,
+      reason: 'permission_denied',
+      message: 'تم رفض صلاحية الموقع. لازم تسمح بالموقع عشان تكمل.',
+      platform: gpsTest.platform
+    };
+  }
+
+  if (gpsTest.reason === 'position_unavailable') {
+    return {
+      blocked: true,
+      reason: 'gps_off',
+      message: 'الـ GPS مقفول. افتح الـ GPS من إعدادات الموبايل وحاول تاني.',
+      platform: gpsTest.platform
+    };
+  }
+
+  if (gpsTest.reason === 'timeout') {
+    return {
+      blocked: true,
+      reason: 'timeout',
+      message: 'تحديد الموقع أخد وقت طويل. اتأكد إن الـ GPS شغال وإنك في مكان مفتوح.',
+      platform: gpsTest.platform
+    };
+  }
+
+  return {
+    blocked: true,
+    reason: 'unknown',
+    message: 'مش قادرين نحدد موقعك. تأكد من صلاحيات الموقع والـ GPS.',
+    platform: gpsTest.platform
+  };
+}
+
+// ═══════════════════════════════════════════════════════
+//   ⚡ Render Location Gate (Full-Screen Blocking Overlay)
+// ═══════════════════════════════════════════════════════
+
+function renderLocationGate(container, gateResult) {
+  const fullName = [
+    maPerson.FirstName, maPerson.SecondName, maPerson.ThirdName, maPerson.FourthName
+  ].filter(Boolean).join(' ');
+
+  const platform = gateResult.platform || detectPlatform();
+
+  let icon = '📍';
+  let title = 'مطلوب صلاحية الموقع';
+  let message = 'لازم تسمح بالموقع عشان تقدر تسجل حضورك.';
+
+  if (gateResult.reason === 'permission_denied') {
+    icon = '🚫';
+    title = 'مطلوب السماح بالموقع';
+    message = 'اضغط على الزرار تحت عشان تسمح بالموقع. من غير السماح، مش هتقدر تسجل حضورك.';
+  } else if (gateResult.reason === 'gps_off') {
+    icon = '📡';
+    title = 'مطلوب تشغيل الـ GPS';
+    message = 'اضغط على الزرار تحت، ولو الـ GPS لسه مقفول، افتحه من إعدادات الموبايل وحاول تاني.';
+  } else if (gateResult.reason === 'timeout') {
+    icon = '⏱️';
+    title = 'تحديد الموقع أخد وقت طويل';
+    message = 'اضغط على الزرار تحت وحاول تاني.';
+  } else if (gateResult.reason === 'very_low_accuracy') {
+    icon = '📡';
+    title = 'دقة GPS ضعيفة جداً';
+    message = gateResult.message || 'اقترب من مكان مفتوح وحاول تاني.';
+  }
+
+  // ═══ ⚡ إنشاء Overlay إجباري يغطي الشاشة كلها ═══
+  let overlay = document.getElementById('maLocationGateOverlay');
+  if (!overlay) {
+    overlay = document.createElement('div');
+    overlay.id = 'maLocationGateOverlay';
+    document.body.appendChild(overlay);
+  }
+
+  overlay.innerHTML = `
+    <div class="ma-location-gate-fullscreen">
+      <div class="ma-location-gate-card">
+        <div class="ma-location-gate-icon">${icon}</div>
+        <h2>${title}</h2>
+        <p>${escapeHtml(message)}</p>
+
+        <div class="ma-location-gate-actions">
+          <button class="ma-gate-btn primary" id="maGateAllowBtn" onclick="requestLocationPermission()">
+            📍 السماح بالموقع
+          </button>
+        </div>
+
+        <div class="ma-gate-user">👤 ${escapeHtml(fullName)}</div>
+      </div>
+    </div>
+  `;
+
+  overlay.style.display = 'flex';
+  document.body.classList.add('ma-gate-active');
+
+  lockEverythingExceptGate();
+  attachGlobalBlockListeners();
+}
+
+function lockEverythingExceptGate() {
+  document.querySelectorAll('button, a, input, select, textarea').forEach(el => {
+    if (el.id === 'maGateAllowBtn') return;
+    if (el.closest('.ma-location-gate-fullscreen')) return;
+    el.style.pointerEvents = 'none';
+    el.style.opacity = '0.5';
+    el.disabled = true;
+  });
+
+  const sidebar = document.querySelector('.sidebar, #sidebar, nav.sidebar');
+  if (sidebar) {
+    sidebar.style.pointerEvents = 'none';
+    sidebar.style.opacity = '0.3';
+  }
+
+  const header = document.querySelector('.topbar, .header, header');
+  if (header) {
+    header.style.pointerEvents = 'none';
+    header.style.opacity = '0.3';
+  }
+}
+
+function attachGlobalBlockListeners() {
+  if (maGlobalListenersAttached) return;
+  maGlobalListenersAttached = true;
+
+  document.addEventListener('click', (e) => {
+    const overlay = document.getElementById('maLocationGateOverlay');
+    if (!overlay || overlay.style.display === 'none') return;
+
+    const allowBtn = document.getElementById('maGateAllowBtn');
+    if (allowBtn && (e.target === allowBtn || allowBtn.contains(e.target))) {
+      return;
+    }
+
+    e.preventDefault();
+    e.stopPropagation();
+    ensureGateButtonVisible();
+  }, true);
+
+  document.addEventListener('touchstart', (e) => {
+    const overlay = document.getElementById('maLocationGateOverlay');
+    if (!overlay || overlay.style.display === 'none') return;
+
+    const allowBtn = document.getElementById('maGateAllowBtn');
+    if (allowBtn && (e.target === allowBtn || allowBtn.contains(e.target))) {
+      return;
+    }
+
+    e.preventDefault();
+    e.stopPropagation();
+    ensureGateButtonVisible();
+  }, { capture: true, passive: false });
+
+  document.addEventListener('keydown', (e) => {
+    const overlay = document.getElementById('maLocationGateOverlay');
+    if (!overlay || overlay.style.display === 'none') return;
+
+    if (e.key === 'Escape' || e.key === 'Esc') {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  }, true);
+}
+
+function ensureGateButtonVisible() {
+  const overlay = document.getElementById('maLocationGateOverlay');
+  if (!overlay) return;
+
+  const allowBtn = document.getElementById('maGateAllowBtn');
+
+  if (!allowBtn) {
+    const actionsDiv = overlay.querySelector('.ma-location-gate-actions');
+    if (actionsDiv) {
+      actionsDiv.innerHTML = `
+        <button class="ma-gate-btn primary" id="maGateAllowBtn" onclick="requestLocationPermission()">
+          📍 السماح بالموقع
+        </button>
+      `;
+    }
+    return;
+  }
+
+  allowBtn.disabled = false;
+  allowBtn.style.pointerEvents = 'auto';
+  allowBtn.style.opacity = '1';
+}
+
+window.requestLocationPermission = async function() {
+  const overlay = document.getElementById('maLocationGateOverlay');
+  if (overlay) {
+    overlay.innerHTML = `
+      <div class="ma-location-gate-fullscreen">
+        <div class="ma-location-gate-card">
+          <div class="ma-location-gate-icon">⏳</div>
+          <h2>جاري طلب صلاحية الموقع...</h2>
+          <p>وافق على طلب المتصفح عشان نكمل.</p>
+          <div class="ma-location-gate-spinner"></div>
+        </div>
+      </div>
+    `;
+  }
+
+  const gateResult = await checkLocationGate();
+
+  if (gateResult.blocked) {
+    renderLocationGate(container, gateResult);
+    return;
+  }
+
+  hideLocationGateOverlay();
+
+  const container = document.querySelector('.ma-container');
+  if (container) {
+    renderMyAttendanceContent(container);
+  }
+};
+
+function hideLocationGateOverlay() {
+  const overlay = document.getElementById('maLocationGateOverlay');
+  if (overlay) {
+    overlay.style.display = 'none';
+    overlay.innerHTML = '';
+  }
+
+  document.body.classList.remove('ma-gate-active');
+
+  document.querySelectorAll('button, a, input, select, textarea').forEach(el => {
+    el.style.pointerEvents = 'auto';
+    el.style.opacity = '1';
+    el.disabled = false;
+  });
+
+  const sidebar = document.querySelector('.sidebar, #sidebar, nav.sidebar');
+  if (sidebar) {
+    sidebar.style.pointerEvents = 'auto';
+    sidebar.style.opacity = '1';
+  }
+
+  const header = document.querySelector('.topbar, .header, header');
+  if (header) {
+    header.style.pointerEvents = 'auto';
+    header.style.opacity = '1';
+  }
+}
+
+// ═══════════════════════════════════════════════════════
+//   ⚡ Smart Accuracy & Radius
+// ═══════════════════════════════════════════════════════
+
+function getAccuracyLevel(accuracy) {
+  const acc = Number(accuracy) || 0;
+  if (acc <= MA_GOOD_ACCURACY) return 'good';
+  if (acc <= MA_FAIR_ACCURACY) return 'fair';
+  if (acc <= MA_MEDIUM_ACCURACY) return 'medium';
+  if (acc <= MA_WEAK_ACCURACY) return 'weak';
+  return 'rejected';
+}
+
+function getAccuracyLevelLabel(accuracy) {
+  const level = getAccuracyLevel(accuracy);
+  const labels = {
+    'good': '🟢 ممتاز',
+    'fair': '🟢 كويس',
+    'medium': '🟡 متوسط',
+    'weak': '🟠 ضعيف',
+    'rejected': '🔴 ضعيف جداً'
+  };
+  return labels[level] || '❓';
+}
+
+function getAdjustedRadius(baseRadius, accuracy, strictMode = false) {
+  const acc = Number(accuracy) || 0;
+
+  // ═══ Strict Mode → مفيش توسيع ═══
+  if (strictMode) {
+    return acc <= MA_GOOD_ACCURACY ? baseRadius : null;
+  }
+
+  // ═══ GPS ممتاز ═══
+  if (acc <= MA_GOOD_ACCURACY) return baseRadius;
+
+  // ═══ GPS كويس (20-50م) → +10م ═══
+  if (acc <= MA_FAIR_ACCURACY) return baseRadius + Math.min(10, MA_MAX_RADIUS_EXPANSION);
+
+  // ═══ GPS متوسط (50-100م) → +20م ═══
+  if (acc <= MA_MEDIUM_ACCURACY) return baseRadius + Math.min(20, MA_MAX_RADIUS_EXPANSION);
+
+  // ═══ GPS ضعيف (100-200م) → +30م (أقصى توسيع) ═══
+  if (acc <= MA_WEAK_ACCURACY) return baseRadius + Math.min(30, MA_MAX_RADIUS_EXPANSION);
+
+  return null;
+}
+
+// ═══════════════════════════════════════════════════════
+//   ⚡ GPS Spoofing Detection
+// ═══════════════════════════════════════════════════════
+
+async function checkGpsSpoofing(gpsLat, gpsLng, accuracy) {
+  // ═══ 1️⃣ accuracy = 0 (fake GPS) ═══
+  if (Number(accuracy) === 0) {
+    return { suspicious: true, reason: 'accuracy_zero' };
+  }
+
+  // ═══ 2️⃣ مقارنة بـ IP Location ═══
+  try {
+    if (!maIpLocationCache) {
+      const res = await fetch('https://ipapi.co/json/', { cache: 'no-store' });
+      if (!res.ok) return { suspicious: false };
+      maIpLocationCache = await res.json();
+    }
+
+    if (maIpLocationCache && maIpLocationCache.latitude && maIpLocationCache.longitude) {
+      const ipDistance = getDistance(
+        gpsLat, gpsLng,
+        maIpLocationCache.latitude, maIpLocationCache.longitude
+      );
+
+      // ═══ لو الفرق > 100 كم → مشتبه به ═══
+      if (ipDistance > 100000) {
+        return {
+          suspicious: true,
+          reason: 'ip_mismatch',
+          ipDistance: Math.round(ipDistance / 1000)
+        };
+      }
+    }
+  } catch (e) {
+    console.warn('IP check failed:', e);
+  }
+
+  return { suspicious: false };
+}
+
+// ═══════════════════════════════════════════════════════
+//   ⚡ Render My Attendance Content
+// ═══════════════════════════════════════════════════════
+
+function renderMyAttendanceContent(container) {
   const fullName = [
     maPerson.FirstName, maPerson.SecondName, maPerson.ThirdName, maPerson.FourthName
   ].filter(Boolean).join(' ');
@@ -188,7 +680,6 @@ function renderMyAttendancePage(area) {
       <select id="maEventSelect" class="ma-select">
         <option value="">-- اختر الحدث --</option>
         ${maEvents.map(e => {
-          const type = String(e.Type || 'once').toLowerCase();
           const endTime = getEventEndTime(e);
           const eventType = maAvailableEventTypes.find(t => t.id === e.EventTypeID);
           const typeIcon = eventType ? (eventType.Icon || '📅') : '📅';
@@ -338,7 +829,7 @@ function renderEventInfo() {
 }
 
 // ═══════════════════════════════════════════════════════
-//   ⚡ Check Location (Enhanced with watchPosition)
+//   ⚡ Check Location (with watchPosition)
 // ═══════════════════════════════════════════════════════
 
 function checkLocation() {
@@ -361,6 +852,13 @@ function checkLocation() {
     return;
   }
 
+  if (maUserLocation && maUserLocation.lat && maUserLocation.lng) {
+    console.log('✅ Using location from gate:', maUserLocation);
+    displayLocationStatus(statusEl, maUserLocation);
+    updateScanButton();
+    return;
+  }
+
   stopLocationWatch();
 
   statusEl.className = 'ma-location-status checking';
@@ -378,7 +876,6 @@ function checkLocation() {
       if (resolved) return;
 
       attempts++;
-
       const accuracy = pos.coords.accuracy;
       const elapsed = Date.now() - startTime;
 
@@ -392,7 +889,7 @@ function checkLocation() {
       const shouldStop =
         accuracy <= MA_GOOD_ACCURACY ||
         elapsed >= MA_LOCATION_TIMEOUT ||
-        (attempts >= MA_MIN_ATTEMPTS && accuracy <= MA_MAX_ACCURACY);
+        (attempts >= MA_MIN_ATTEMPTS && accuracy <= MA_REJECT_ACCURACY);
 
       if (shouldStop) {
         resolved = true;
@@ -467,38 +964,60 @@ function finalizeLocationCheck(position, statusEl) {
     accuracy: position.coords.accuracy
   };
 
-  console.log(`✅ Final location: accuracy=${Math.round(maUserLocation.accuracy)}m`);
+  displayLocationStatus(statusEl, maUserLocation);
+  updateScanButton();
+}
 
-  if (maUserLocation.accuracy > MA_MAX_ACCURACY) {
+function displayLocationStatus(statusEl, loc) {
+  const accuracy = Math.round(loc.accuracy || 0);
+  const level = getAccuracyLevel(accuracy);
+  const levelLabel = getAccuracyLevelLabel(accuracy);
+
+  console.log(`✅ Location: accuracy=${accuracy}m, level=${level}`);
+
+  if (accuracy > MA_REJECT_ACCURACY) {
     statusEl.className = 'ma-location-status invalid';
-    statusEl.innerHTML = `<span class="dot"></span><span>⚠️ دقة GPS ضعيفة (${Math.round(maUserLocation.accuracy)}م). اقترب من نافذة/باب وحاول مجددًا.</span>`;
-    updateScanButton();
+    statusEl.innerHTML = `<span class="dot"></span><span>⚠️ دقة GPS ضعيفة جداً (${accuracy}م). اقترب من مكان مفتوح وحاول مجددًا.</span>`;
     return;
   }
 
-  const check = validateLocation(maUserLocation);
+  const check = validateLocation(loc);
 
   if (check.valid) {
-    statusEl.className = 'ma-location-status valid';
     const locName = check.location ? check.location.Name : '';
     const distStr = check.distance ? ` (${Math.round(check.distance)}م)` : '';
-    const accStr = ` [دقة: ${Math.round(maUserLocation.accuracy)}م]`;
-    statusEl.innerHTML = `<span class="dot"></span><span>✅ داخل النطاق${locName ? ' — ' + escapeHtml(locName) : ''}${distStr}${accStr}</span>`;
+    const accStr = ` [دقة: ${accuracy}م]`;
+
+    let statusClass = 'valid';
+    if (level === 'medium' || level === 'weak') statusClass = 'warning';
+
+    let adjustedNote = '';
+    if (check.isAdjusted) {
+      adjustedNote = `<br><span style="font-size:12px;color:#f59e0b;">⚠️ GPS ${levelLabel} — تم توسيع النطاق لـ ${Math.round(check.adjustedRadius)}م</span>`;
+    }
+
+    statusEl.className = `ma-location-status ${statusClass}`;
+    statusEl.innerHTML = `
+      <span class="dot"></span>
+      <span>${levelLabel} — داخل النطاق${locName ? ' — ' + escapeHtml(locName) : ''}${distStr}${accStr}</span>
+      ${adjustedNote}
+    `;
   } else {
     statusEl.className = 'ma-location-status invalid';
 
     let reasonText = 'أنت خارج النطاق المسموح';
     if (check.reason === 'no_locations') reasonText = 'الحدث غير مرتبط بأماكن';
-    else if (check.reason === 'low_accuracy') reasonText = 'دقة GPS ضعيفة';
+    else if (check.reason === 'very_low_accuracy') reasonText = `دقة GPS ضعيفة جداً (${accuracy}م) — اقترب من مكان مفتوح`;
+    else if (check.reason === 'out_of_range') {
+      reasonText = `أنت على بعد ${check.distance ? Math.round(check.distance) + ' متر' : 'بعيد'} من المكان — اقترب أكتر`;
+    }
 
     statusEl.innerHTML = `<span class="dot"></span><span>❌ ${reasonText}</span>`;
   }
-
-  updateScanButton();
 }
 
 // ═══════════════════════════════════════════════════════
-//   Validate Location
+//   Validate Location (with Smart Radius + Strict Mode)
 // ═══════════════════════════════════════════════════════
 
 function validateLocation(loc) {
@@ -509,8 +1028,16 @@ function validateLocation(loc) {
     return { valid: false, location: null, reason: 'no_event' };
   }
 
-  if ((loc.accuracy || 0) > MA_MAX_ACCURACY) {
-    return { valid: false, location: null, reason: 'low_accuracy' };
+  const accuracy = Number(loc.accuracy) || 0;
+  const strictMode = maSettings.StrictLocationMode === true;
+
+  if (accuracy > MA_REJECT_ACCURACY) {
+    return {
+      valid: false,
+      location: null,
+      reason: 'very_low_accuracy',
+      accuracy
+    };
   }
 
   const allowedLocations = getAllowedLocationsForEvent(maSelectedEvent);
@@ -521,34 +1048,49 @@ function validateLocation(loc) {
 
   let bestMatch = null;
   let bestDistance = Infinity;
+  let bestAdjustedRadius = null;
 
   for (const targetLoc of allowedLocations) {
     const distance = getDistance(loc.lat, loc.lng, targetLoc.Lat, targetLoc.Lng);
 
-    const allowed = MA_STRICT_RADIUS
+    const baseRadius = MA_STRICT_RADIUS
       ? (targetLoc.Radius || 4)
       : ((targetLoc.Radius || 4) + (targetLoc.Tolerance || 15));
 
-    if (distance <= allowed) {
+    const adjustedRadius = getAdjustedRadius(baseRadius, accuracy, strictMode);
+
+    if (adjustedRadius === null) continue;
+
+    if (distance <= adjustedRadius) {
       if (distance < bestDistance) {
         bestDistance = distance;
         bestMatch = targetLoc;
+        bestAdjustedRadius = adjustedRadius;
       }
     }
   }
 
   if (bestMatch) {
+    const level = getAccuracyLevel(accuracy);
+    const levelLabel = getAccuracyLevelLabel(accuracy);
+
     return {
       valid: true,
       location: bestMatch,
-      distance: bestDistance
+      distance: bestDistance,
+      accuracy,
+      level,
+      levelLabel,
+      adjustedRadius: bestAdjustedRadius,
+      isAdjusted: bestAdjustedRadius !== null && accuracy > MA_GOOD_ACCURACY && !strictMode
     };
   }
 
   return {
     valid: false,
     location: null,
-    reason: 'out_of_range'
+    reason: 'out_of_range',
+    accuracy
   };
 }
 
@@ -560,11 +1102,7 @@ function getAllowedLocationsForEvent(event) {
   }
 
   const ids = Array.isArray(event.LocationIds) ? event.LocationIds : [];
-
-  if (ids.length === 0) {
-    return [];
-  }
-
+  if (ids.length === 0) return [];
   return maAvailableLocations.filter(loc => ids.includes(loc.id));
 }
 
@@ -605,30 +1143,39 @@ function updateScanButton() {
     if (!maUserLocation) {
       canScan = false;
       reason = 'جاري التحقق من الموقع...';
-    } else if (maUserLocation.accuracy > MA_MAX_ACCURACY) {
-      canScan = false;
-      reason = `دقة GPS ضعيفة (${Math.round(maUserLocation.accuracy)}م)`;
     } else {
-      const check = validateLocation(maUserLocation);
+      const accuracy = Number(maUserLocation.accuracy) || 0;
 
-      if (!check.valid) {
+      if (accuracy > MA_REJECT_ACCURACY) {
         canScan = false;
+        reason = `دقة GPS ضعيفة جداً (${Math.round(accuracy)}م)`;
+      } else {
+        const check = validateLocation(maUserLocation);
+        if (!check.valid) {
+          canScan = false;
 
-        if (check.reason === 'no_locations') {
-          reason = 'الحدث غير مرتبط بأماكن';
-        } else if (check.reason === 'low_accuracy') {
-          reason = `دقة GPS ضعيفة`;
-        } else if (check.reason === 'out_of_range') {
-          reason = 'أنت خارج نطاق الأماكن';
-        } else {
-          reason = 'الموقع غير صالح';
+          if (check.reason === 'no_locations') reason = 'الحدث غير مرتبط بأماكن';
+          else if (check.reason === 'very_low_accuracy') reason = `دقة GPS ضعيفة جداً (${Math.round(accuracy)}م)`;
+          else if (check.reason === 'out_of_range') reason = 'أنت خارج نطاق الأماكن';
+          else reason = 'الموقع غير صالح';
         }
       }
     }
   }
 
   btn.disabled = !canScan;
-  btn.innerHTML = canScan ? '📷 تشغيل الكاميرا' : `⛔ ${reason}`;
+
+  if (canScan) {
+    const accuracy = Number(maUserLocation?.accuracy) || 0;
+    const level = getAccuracyLevel(accuracy);
+    if (level === 'medium' || level === 'weak') {
+      btn.innerHTML = `📷 تشغيل الكاميرا ${getAccuracyLevelLabel(accuracy)} (${Math.round(accuracy)}م)`;
+    } else {
+      btn.innerHTML = '📷 تشغيل الكاميرا';
+    }
+  } else {
+    btn.innerHTML = `⛔ ${reason}`;
+  }
 }
 
 // ═══════════════════════════════════════════════════════
@@ -643,8 +1190,9 @@ async function openScanner() {
   if (locationEnabled) {
     if (!maUserLocation) { alert('جاري التحقق من الموقع، انتظر قليلاً'); return; }
 
-    if (maUserLocation.accuracy > MA_MAX_ACCURACY) {
-      alert(`دقة GPS ضعيفة (${Math.round(maUserLocation.accuracy)} متر). اقترب من المكان وحاول مرة أخرى.`);
+    const accuracy = Number(maUserLocation.accuracy) || 0;
+    if (accuracy > MA_REJECT_ACCURACY) {
+      alert(`دقة GPS ضعيفة جداً (${Math.round(accuracy)} متر). اقترب من المكان وحاول مرة أخرى.`);
       return;
     }
 
@@ -715,7 +1263,7 @@ async function onScanSuccess(decodedText) {
 }
 
 // ═══════════════════════════════════════════════════════
-//   Process Scan
+//   Process Scan (with Anti-Spoofing + Audit Flags)
 // ═══════════════════════════════════════════════════════
 
 async function processScan(scannedText) {
@@ -747,31 +1295,38 @@ async function processScan(scannedText) {
     }
 
     const allowedLocations = getAllowedLocationsForEvent(maSelectedEvent);
-
     if (allowedLocations.length === 0) {
       return showResult('error', 'الحدث غير مرتبط بأماكن', 'تواصل مع المسؤول.');
     }
 
     const scannedLocation = allowedLocations.find(loc => loc.QRCode === scannedText);
-
     if (!scannedLocation) {
       return showResult('error', 'QR غير صالح', 'هذا QR ليس من الأماكن المسموحة لهذا الحدث.');
     }
 
     const locationEnabled = maSettings.LocationEnabled !== false;
+    let finalCheck = null;
+    let finalDistance = null;
+    let finalAdjustedRadius = null;
+    let suspiciousFlag = false;
+    let suspiciousReason = null;
 
     if (locationEnabled) {
       if (!maUserLocation) {
         return showResult('error', 'لم يتم تحديد الموقع', 'اسمح بالوصول للموقع وحاول مرة أخرى.');
       }
 
-      if (maUserLocation.accuracy > MA_MAX_ACCURACY) {
+      const accuracy = Number(maUserLocation.accuracy) || 0;
+
+      if (accuracy > MA_REJECT_ACCURACY) {
         return showResult(
           'error',
-          'دقة GPS ضعيفة',
-          `دقة الموقع ${Math.round(maUserLocation.accuracy)} متر. اقترب من المكان.`
+          'دقة GPS ضعيفة جداً',
+          `دقة الموقع ${Math.round(accuracy)} متر. اقترب من مكان مفتوح وحاول مرة أخرى.`
         );
       }
+
+      const strictMode = maSettings.StrictLocationMode === true;
 
       const distance = getDistance(
         maUserLocation.lat,
@@ -780,19 +1335,63 @@ async function processScan(scannedText) {
         scannedLocation.Lng
       );
 
-      const allowed = MA_STRICT_RADIUS
+      const baseRadius = MA_STRICT_RADIUS
         ? (scannedLocation.Radius || 4)
         : ((scannedLocation.Radius || 4) + (scannedLocation.Tolerance || 15));
 
-      if (distance > allowed) {
+      const adjustedRadius = getAdjustedRadius(baseRadius, accuracy, strictMode);
+
+      if (adjustedRadius === null) {
+        return showResult(
+          'error',
+          strictMode ? '🔒 الوضع الصارم' : 'دقة GPS ضعيفة جداً',
+          strictMode
+            ? `الوضع الصارم يتطلب دقة GPS عالية (≤ ${MA_GOOD_ACCURACY}م). دقتك الحالية: ${Math.round(accuracy)}م.`
+            : `دقة الموقع ${Math.round(accuracy)} متر. اقترب من مكان مفتوح وحاول مرة أخرى.`
+        );
+      }
+
+      // ═══ ⚡ Distance Limit (منع الغش من بعيد) ═══
+      if (distance > MA_MAX_ALLOWED_DISTANCE) {
         return showResult(
           'error',
           'خارج النطاق',
-          `أنت على بعد ${Math.round(distance)} متر من "${scannedLocation.Name}". النطاق المسموح ${allowed} متر.`
+          `أنت على بعد ${Math.round(distance)} متر من "${scannedLocation.Name}". أقصى مسافة مسموحة ${MA_MAX_ALLOWED_DISTANCE} متر.`
         );
       }
+
+      if (distance > adjustedRadius) {
+        return showResult(
+          'error',
+          'خارج النطاق',
+          `أنت على بعد ${Math.round(distance)} متر من "${scannedLocation.Name}". النطاق المسموح ${Math.round(adjustedRadius)} متر.`
+        );
+      }
+
+      // ═══ ⚡ Anti-Spoofing ═══
+      const spoofCheck = await checkGpsSpoofing(
+        maUserLocation.lat,
+        maUserLocation.lng,
+        accuracy
+      );
+
+      if (spoofCheck.suspicious) {
+        suspiciousFlag = true;
+        suspiciousReason = spoofCheck.reason;
+        console.warn('⚠️ Spoofing detected:', spoofCheck);
+      }
+
+      finalCheck = {
+        accuracy,
+        level: getAccuracyLevel(accuracy),
+        levelLabel: getAccuracyLevelLabel(accuracy),
+        isAdjusted: accuracy > MA_GOOD_ACCURACY && !strictMode
+      };
+      finalDistance = Math.round(distance);
+      finalAdjustedRadius = Math.round(adjustedRadius);
     }
 
+    // ═══ فحص التعارض ═══
     const conflictCheck = await checkEventConflict(
       maPerson.id,
       maSelectedEvent.id,
@@ -809,12 +1408,13 @@ async function processScan(scannedText) {
       );
     }
 
+    // ═══ فحص التكرار ═══
     const isDup = await checkAlreadyRegistered(maPerson.id, maSelectedEvent.id, occurrenceDate);
-
     if (isDup) {
       return showResult('error', 'مسجّل بالفعل', 'سجّلت حضورك مسبقاً لهذا الحدث.');
     }
 
+    // ═══ ⚡ تسجيل الحضور مع تفاصيل Audit ═══
     await addDoc(collection(db, COLLECTIONS.ATTENDANCE), {
       PersonID: maPerson.id,
       PersonName: [maPerson.FirstName, maPerson.SecondName, maPerson.ThirdName, maPerson.FourthName].filter(Boolean).join(' '),
@@ -832,13 +1432,31 @@ async function processScan(scannedText) {
         name: scannedLocation.Name,
         lat: maUserLocation?.lat || null,
         lng: maUserLocation?.lng || null,
-        accuracy: maUserLocation?.accuracy || null
+        accuracy: maUserLocation?.accuracy || null,
+        // ═══ ⚡ Audit Details ═══
+        baseRadius: Math.round((scannedLocation.Radius || 4) + (scannedLocation.Tolerance || 15)),
+        adjustedRadius: finalAdjustedRadius,
+        distance: finalDistance,
+        accuracyLevel: finalCheck?.level || null,
+        wasAdjusted: finalCheck?.isAdjusted || false,
+        suspicious: suspiciousFlag,
+        suspiciousReason: suspiciousReason
       },
       Notes: ''
     });
 
     playSound('success');
-    showResult('success', 'تم تسجيل حضورك', `${maSelectedEvent.Title || ''} — ${scannedLocation.Name}`);
+
+    // ═══ ⚡ رسالة النجاح (مع تحذير لو مشتبه به) ═══
+    let successMsg = `${maSelectedEvent.Title || ''} — ${scannedLocation.Name}`;
+    if (finalCheck?.isAdjusted) {
+      successMsg += `\n\n⚠️ تم توسيع النطاق لـ ${finalAdjustedRadius}م بسبب دقة GPS (${Math.round(finalCheck.accuracy)}م)`;
+    }
+    if (suspiciousFlag) {
+      successMsg += `\n\n🔍 ملاحظة: تم تسجيل العملية للمراجعة`;
+    }
+
+    showResult('success', 'تم تسجيل حضورك', successMsg);
 
   } catch (err) {
     console.error('❌ Process scan error:', err);
@@ -968,12 +1586,11 @@ function playSound(type) {
 }
 
 // ═══════════════════════════════════════════════════════
-//   ⚡ Time Helpers (يدعم الأحداث العابرة لمنتصف الليل)
+//   Time Helpers (Overnight Events Support)
 // ═══════════════════════════════════════════════════════
 
 function getEventEndTime(event) {
   if (!event) return '';
-
   if (event.EndTime) return String(event.EndTime);
 
   const time = String(event.Time || '00:00');
@@ -1007,26 +1624,19 @@ function isEventOpenNow(event) {
   const openBefore = Number(maSettings.OpenBeforeMinutes || 30);
   const closeAfter = Number(maSettings.CloseAfterMinutes || 15);
 
-  // ═══ هل الحدث بيعبر منتصف الليل؟ ═══
   const isOvernight = endMinutes < startMinutes;
 
   if (isOvernight) {
-    // ═══ النافذة: من start - openBefore → 23:59 + 00:00 → end + closeAfter ═══
     const openTime = startMinutes - openBefore;
     const closeTime = endMinutes + closeAfter;
 
-    // ═══ الحالة 1: الوقت الحالي بعد الفتح وقبل منتصف الليل ═══
     const inBeforeMidnight = nowMinutes >= openTime && nowMinutes <= 23 * 60 + 59;
-
-    // ═══ الحالة 2: الوقت الحالي بعد منتصف الليل وقبل الإغلاق ═══
     const inAfterMidnight = nowMinutes >= 0 && nowMinutes <= closeTime;
 
     return inBeforeMidnight || inAfterMidnight;
   } else {
-    // ═══ الحدث في نفس اليوم ═══
     const openTime = startMinutes - openBefore;
     const closeTime = endMinutes + closeAfter;
-
     return nowMinutes >= openTime && nowMinutes <= closeTime;
   }
 }
@@ -1039,7 +1649,6 @@ function getTodayOccurrence(event) {
   const todayStr = formatDateISO(today);
   const type = String(event.Type || 'once').toLowerCase();
 
-  // ═══ 1️⃣ أحداث أسبوعية (weekly) ═══
   if (type === 'weekly') {
     const days = ['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'];
     const todayJsDay = today.getDay();
@@ -1051,19 +1660,14 @@ function getTodayOccurrence(event) {
 
     if (startJsDay === -1) return null;
 
-    // ═══ النهاردة يوم البداية ═══
-    if (todayJsDay === startJsDay) {
-      return todayStr;
-    }
+    if (todayJsDay === startJsDay) return todayStr;
 
-    // ═══ هل النهاردة يوم النهاية أو في المنتصف؟ ═══
     if (startJsDay !== endJsDay && endJsDay !== -1) {
       const diffFromStart = (todayJsDay - startJsDay + 7) % 7;
       let totalSpan = (endJsDay - startJsDay + 7) % 7;
       if (totalSpan === 0) totalSpan = 7;
 
       if (diffFromStart > 0 && diffFromStart <= totalSpan) {
-        // ═══ ده اليوم التالي للحدث الأسبوعي — نرجّع تاريخ النهاردة عشان التسجيل ═══
         return todayStr;
       }
     }
@@ -1071,7 +1675,6 @@ function getTodayOccurrence(event) {
     return null;
   }
 
-  // ═══ 2️⃣ أحداث فردية (once) ═══
   if (type === 'once') {
     const startDateStr = event.StartDate || event.Date;
     if (!startDateStr) return null;
@@ -1106,7 +1709,7 @@ function escapeHtml(str) {
 }
 
 // ═══════════════════════════════════════════════════════
-//   Cleanup on page unload
+//   Cleanup
 // ═══════════════════════════════════════════════════════
 
 window.addEventListener('beforeunload', () => {
@@ -1119,3 +1722,4 @@ window.addEventListener('beforeunload', () => {
 
 window.loadMyAttendancePage = loadMyAttendancePage;
 window.stopLocationWatch = stopLocationWatch;
+window.retryLocationGate = requestLocationPermission;
